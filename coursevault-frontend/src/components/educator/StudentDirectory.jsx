@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Users, Search, X, Loader, AlertTriangle, ShieldOff, ShieldCheck, Mail } from 'lucide-react';
+import { Users, Search, X, Loader, AlertTriangle, ShieldOff, ShieldCheck, Mail, UserPlus } from 'lucide-react';
 import { fetchAPI } from '../../services/api.js';
+import { useAuth } from '../../context/AuthContext.jsx';
+import Button from '../ui/Button.jsx';
 
 /**
  * How long ago, in words.
@@ -27,6 +29,31 @@ function ago(iso) {
 
 const fullDate = (iso) => (iso ? new Date(iso).toLocaleString() : '—');
 
+/** "12 Dec 26, 3:40 pm" — when an enrolment happened, to the minute. */
+const enrolledAt = (iso) =>
+  iso
+    ? new Date(iso).toLocaleString('en-GB', {
+        day: 'numeric', month: 'short', year: '2-digit', hour: 'numeric', minute: '2-digit', hour12: true,
+      })
+    : '—';
+
+/**
+ * How an enrolment came about, as the pill shows it.
+ *
+ * `enrolled_via` comes from the server: stored for new enrolments, classified
+ * from the payment record for older ones.
+ */
+const VIA = {
+  payu: { label: 'Online · PayU', tone: 'green' },
+  razorpay: { label: 'Online · Razorpay', tone: 'green' },
+  paid: { label: 'Paid online', tone: 'green' },
+  cash: { label: 'Cash', tone: 'amber' },
+  complimentary: { label: 'Complimentary', tone: 'grey' },
+  free: { label: 'Free course', tone: 'grey' },
+  free_or_granted: { label: 'Free / granted', tone: 'grey' },
+};
+const via = (r) => VIA[r.enrolled_via] || { label: '—', tone: 'grey' };
+
 /** Days since a timestamp, or null when it never happened. */
 function daysSince(iso) {
   if (!iso) return null;
@@ -40,8 +67,12 @@ function daysSince(iso) {
  * subjects appears three times, because "enrolled in which course" is the
  * question and collapsing them would hide the answer.
  */
-export default function StudentDirectory() {
+export default function StudentDirectory({ courses: allCourses = [] }) {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const [rows, setRows] = useState([]);
+  const [sortBy, setSortBy] = useState('attention');
+  const [showGrant, setShowGrant] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
@@ -78,12 +109,17 @@ export default function StudentDirectory() {
    */
   const [view, setView] = useState('students');
 
+  const loadRows = async () => {
+    const data = await fetchAPI('/analytics/students');
+    return data?.students ?? [];
+  };
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const data = await fetchAPI('/analytics/students');
-        if (!cancelled) setRows(data?.students ?? []);
+        const next = await loadRows();
+        if (!cancelled) setRows(next);
       } catch (err) {
         if (!cancelled) setError(err.message || 'Could not load the student list.');
       } finally {
@@ -92,6 +128,22 @@ export default function StudentDirectory() {
     })();
     return () => { cancelled = true; };
   }, []);
+
+  /*
+   * After a grant by email: say so in the section's own status line, and show
+   * the new row. A failed grant is shown inside the form instead, beside the
+   * fields it is about, rather than up above the filters.
+   */
+  const onGranted = async (message) => {
+    setActionError('');
+    setActionMessage(message);
+    setShowGrant(false);
+    try {
+      setRows(await loadRows());
+    } catch {
+      // The grant itself succeeded; a stale list is the lesser problem.
+    }
+  };
 
   const revokeAccess = async (r) => {
     if (!r.enrollment_id || r.status !== 'active') return;
@@ -239,9 +291,15 @@ export default function StudentDirectory() {
    * would mean one of the two views lied about its own total.
    */
   const shown = useMemo(() => {
-    if (view === 'payments') return filtered.filter((r) => Number(r.payment_attempts || 0) > 0);
-    return filtered.filter((r) => r.enrollment_id);
-  }, [filtered, view]);
+    const list = view === 'payments'
+      ? filtered.filter((r) => Number(r.payment_attempts || 0) > 0)
+      : filtered.filter((r) => r.enrollment_id);
+    // "Needs attention" keeps the server's order: unfinished payments, then
+    // students who never signed in. "Newest" answers "who enrolled lately".
+    if (sortBy !== 'newest') return list;
+    const at = (r) => new Date((view === 'payments' ? r.last_attempt_at : r.enrolled_at) || 0).getTime();
+    return [...list].sort((a, b) => at(b) - at(a));
+  }, [filtered, view, sortBy]);
 
   const counts = useMemo(() => ({
     students: filtered.filter((r) => r.enrollment_id).length,
@@ -312,7 +370,22 @@ export default function StudentDirectory() {
         <span className="ml-auto text-xs font-bold text-gray-500">
           {uniqueStudents} student{uniqueStudents === 1 ? '' : 's'} · {rows.length} enrolment{rows.length === 1 ? '' : 's'}
         </span>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={() => setShowGrant((v) => !v)}
+            aria-expanded={showGrant}
+            className="inline-flex items-center gap-1 rounded-lg border-2 border-black bg-[#F9E076] px-2.5 py-1 text-xs font-black"
+          >
+            {showGrant ? <X size={12} /> : <UserPlus size={12} />}
+            {showGrant ? 'Close' : 'Add student'}
+          </button>
+        )}
       </div>
+
+      {isAdmin && showGrant && (
+        <GrantByEmailForm courses={allCourses} onGranted={onGranted} />
+      )}
 
       {neverLoggedIn > 0 && (
         <p className="flex items-center gap-1.5 text-xs font-bold text-[#F26B4D] mb-3">
@@ -363,6 +436,16 @@ export default function StudentDirectory() {
           {courses.map(([id, title]) => (
             <option key={id} value={id}>{title}</option>
           ))}
+        </select>
+
+        <select
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value)}
+          aria-label="Sort"
+          className="px-3 py-2 rounded-xl border-2 border-black font-bold text-sm bg-white"
+        >
+          <option value="attention">Needs attention first</option>
+          <option value="newest">Newest first</option>
         </select>
       </div>
 
@@ -515,6 +598,7 @@ export default function StudentDirectory() {
                   <th className="py-2 pr-3 font-black uppercase text-xs">Course</th>
                   {view === 'students' ? (
                     <>
+                      <th className="py-2 pr-3 font-black uppercase text-xs">Enrolled</th>
                       <th className="py-2 pr-3 font-black uppercase text-xs">Access</th>
                       <th className="py-2 pr-2 font-black uppercase text-xs">Last login</th>
                     </>
@@ -678,13 +762,14 @@ function StudentRow({ r, view, onRevoke, onGrant, revoking, checked, onToggle })
       </td>
       {view === 'students' ? (
         <>
+          {/* When and how, side by side: the question an admin asks about a
+              new name in the list is "when did they join, and did they pay". */}
+          <td className="py-2.5 pr-3 whitespace-nowrap">
+            <div className="font-bold" title={fullDate(r.enrolled_at)}>{enrolledAt(r.enrolled_at)}</div>
+            <EnrolledVia r={r} />
+          </td>
           <td className="py-2.5 pr-3 whitespace-nowrap">
             <span className={`font-bold ${lapsed ? 'text-[#E63946]' : ''}`}>{accessLabel}</span>
-            {/* The enrolment date, demoted to a second line. It is context for
-                the access state, not a column anyone scans on its own. */}
-            <div className="text-[11px] font-medium text-gray-500" title={fullDate(r.enrolled_at)}>
-              since {r.enrolled_at ? new Date(r.enrolled_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: '2-digit' }) : '—'}
-            </div>
           </td>
           <td className="py-2.5 pr-2 whitespace-nowrap" title={fullDate(r.last_login)}>
             <span className={`font-bold ${lastLoginWarning ? 'text-[#F26B4D]' : ''}`}>{lastLogin}</span>
@@ -797,10 +882,9 @@ function StudentCard({ r, view, onRevoke, onGrant, revoking, checked, onToggle }
       {/* The card shows whichever story the current view is about, so the two
           halves of the UI never disagree about what is being looked at. */}
       {view === 'students' ? (
-        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-gray-600">
-          <span title={fullDate(r.enrolled_at)}>
-            Enrolled {r.enrolled_at ? new Date(r.enrolled_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: '2-digit' }) : '—'}
-          </span>
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-600">
+          <span title={fullDate(r.enrolled_at)}>Enrolled {enrolledAt(r.enrolled_at)}</span>
+          <EnrolledVia r={r} inline />
           <span className={lapsed || r.status !== 'active' ? 'text-[#E63946] font-bold' : ''}>Access: {accessLabel}</span>
         </div>
       ) : (
@@ -856,5 +940,157 @@ function StudentCard({ r, view, onRevoke, onGrant, revoking, checked, onToggle }
         </div>
       )}
     </div>
+  );
+}
+
+/** The "how" of an enrolment: a pill, and who granted it when an admin did. */
+function EnrolledVia({ r, inline = false }) {
+  const v = via(r);
+  const by = (r.enrolled_via === 'cash' || r.enrolled_via === 'complimentary') && r.granted_by_name
+    ? `by ${r.granted_by_name}`
+    : null;
+  return (
+    <span className={`${inline ? 'inline-flex' : 'mt-0.5 flex'} items-center gap-1.5`} title={r.enrollment_note || undefined}>
+      <span className={`inline-block rounded-full border border-black/15 px-2 py-0.5 text-[11px] font-black ${PAY_TONE[v.tone]}`}>
+        {v.label}
+      </span>
+      {by && <span className="text-[11px] font-medium text-gray-500">{by}</span>}
+    </span>
+  );
+}
+
+/**
+ * Admin only: give a registered student a course paid for in cash, or free.
+ *
+ * Inline rather than a dialog: it sits above the list it adds to, so the new
+ * row appearing underneath is the confirmation.
+ */
+function GrantByEmailForm({ courses, onGranted }) {
+  const [email, setEmail] = useState('');
+  const [courseId, setCourseId] = useState('');
+  const [method, setMethod] = useState('cash');
+  const [amount, setAmount] = useState('');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const course = courses.find((c) => String(c.id) === courseId);
+  const label = 'font-bold text-sm ml-1 mb-1 block';
+  // Inputs as the search box above is written; selects as the course filter.
+  const field = 'w-full px-3 py-2 rounded-xl border-2 border-black font-medium text-sm bg-white focus:outline-none focus:shadow-[3px_3px_0px_0px_#F26B4D]';
+  const pick = 'w-full px-3 py-2 rounded-xl border-2 border-black font-bold text-sm bg-white';
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const res = await fetchAPI('/analytics/enrollments/grant-by-email', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: email.trim(),
+          courseId,
+          method,
+          amount: method === 'cash' && amount !== '' ? Number(amount) : undefined,
+          note: note.trim() || undefined,
+        }),
+      });
+      onGranted(res.message || 'Access granted.');
+    } catch (err) {
+      setError(err.message || 'Could not grant access. Please try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form onSubmit={submit} className="mb-4 rounded-xl border-2 border-black bg-[#FFF9E0] p-3 md:p-4 flex flex-col gap-3">
+      <p className="text-xs font-bold text-gray-600">
+        For a student who paid in cash or is getting the course free. They must already have an account with this email.
+      </p>
+
+      {error && (
+        <p role="alert" className="rounded-lg border-2 border-red-500 bg-red-50 p-2 text-sm font-bold text-red-700">
+          {error}
+        </p>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div>
+          <label htmlFor="grant-email" className={label}>Student email</label>
+          <input
+            id="grant-email"
+            type="email"
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="student@example.com"
+            className={field}
+          />
+        </div>
+        <div>
+          <label htmlFor="grant-course" className={label}>Course</label>
+          <select
+            id="grant-course"
+            required
+            value={courseId}
+            onChange={(e) => setCourseId(e.target.value)}
+            className={pick}
+          >
+            <option value="">Choose a course</option>
+            {courses.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.parent_title ? `${c.title} · in ${c.parent_title}` : c.title}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label htmlFor="grant-method" className={label}>How they paid</label>
+          <select
+            id="grant-method"
+            value={method}
+            onChange={(e) => setMethod(e.target.value)}
+            className={pick}
+          >
+            <option value="cash">Cash</option>
+            <option value="complimentary">Complimentary</option>
+          </select>
+        </div>
+        {method === 'cash' && (
+          <div>
+            <label htmlFor="grant-amount" className={label}>Amount received (₹)</label>
+            <input
+              id="grant-amount"
+              type="number"
+              min="0"
+              step="0.01"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              placeholder={course ? `${Number(course.price) || 0} — the course price` : 'Defaults to the course price'}
+              className={field}
+            />
+          </div>
+        )}
+        <div className="md:col-span-2">
+          <label htmlFor="grant-note" className={label}>Note (optional)</label>
+          <input
+            id="grant-note"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            maxLength={500}
+            placeholder="Receipt number, who collected it…"
+            className={field}
+          />
+        </div>
+      </div>
+
+      <div className="flex justify-end">
+        <Button type="submit" variant="primary" className="py-2" disabled={busy}>
+          {busy ? <Loader size={16} className="animate-spin" /> : <UserPlus size={16} />}
+          {busy ? 'Adding…' : 'Add student'}
+        </Button>
+      </div>
+    </form>
   );
 }

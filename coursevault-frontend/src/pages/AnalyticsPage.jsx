@@ -161,7 +161,7 @@ export default function AnalyticsPage() {
           doing", this answers "how is this person doing", and the second
           question is usually the one that leads to a phone call. */}
       <div className="mt-8 md:mt-12">
-        <StudentDirectory />
+        <StudentDirectory courses={courses} />
       </div>
     </div>
   );

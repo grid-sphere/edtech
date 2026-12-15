@@ -2,6 +2,9 @@ import express from "express";
 import pool from "../config/database.js";
 import authMiddleware from "../middleware/auth.js";
 import { classOrderSql } from "../utils/courseOrder.js";
+import crypto from "crypto";
+import { activeEnrolmentSql, expiryFrom } from "../utils/enrollmentAccess.js";
+import { notifyUsers } from "../utils/notify.js";
 
 const router = express.Router();
 
@@ -68,7 +71,9 @@ router.get("/students", authMiddleware, async (req, res) => {
                     COUNT(*) FILTER (WHERE po.status = 'created')::int     AS abandoned_attempts,
                     -- The most recent outcome, which is what the column shows.
                     (ARRAY_AGG(po.status ORDER BY po.created_at DESC))[1]  AS last_payment_status,
-                    MAX(po.amount) FILTER (WHERE po.status = 'completed')  AS paid_amount
+                    MAX(po.amount) FILTER (WHERE po.status = 'completed')  AS paid_amount,
+                    (ARRAY_AGG(po.provider ORDER BY po.created_at DESC)
+                        FILTER (WHERE po.status = 'completed'))[1]         AS paid_provider
                   FROM payment_orders po
                  GROUP BY po.user_id, po.course_id
             )
@@ -89,6 +94,20 @@ router.get("/students", authMiddleware, async (req, res) => {
                 e.status,
                 e.payment_status,
                 e.amount_paid,
+                /*
+                 * How the student came to be enrolled: payu, razorpay, cash,
+                 * complimentary, free. Stored since enrollment_method existed;
+                 * older rows are classified from their completed order, and
+                 * those with none as 'free_or_granted' — a free course and a
+                 * hand-granted one looked identical before.
+                 */
+                CASE WHEN e.id IS NULL THEN NULL
+                     ELSE COALESCE(e.enrollment_method, pay.paid_provider,
+                                   CASE WHEN COALESCE(e.amount_paid, 0) > 0 THEN 'paid'
+                                        ELSE 'free_or_granted' END)
+                END             AS enrolled_via,
+                granter.name    AS granted_by_name,
+                e.enrollment_note,
                 COALESCE(pay.payment_attempts, 0)    AS payment_attempts,
                 COALESCE(pay.failed_attempts, 0)     AS failed_attempts,
                 COALESCE(pay.abandoned_attempts, 0)  AS abandoned_attempts,
@@ -127,6 +146,7 @@ router.get("/students", authMiddleware, async (req, res) => {
             LEFT JOIN enrollments e  ON e.user_id = p.user_id AND e.course_id = p.course_id
             LEFT JOIN pay            ON pay.user_id = p.user_id AND pay.course_id = p.course_id
             LEFT JOIN courses parent ON parent.id = c.parent_course_id
+            LEFT JOIN users granter  ON granter.id = e.granted_by
             ORDER BY
                 /*
                  * Unfinished business first.
@@ -149,6 +169,157 @@ router.get("/students", authMiddleware, async (req, res) => {
     }
 });
 
+
+/**
+ * POST /api/analytics/enrollments/grant-by-email
+ *
+ * Admin only. Give a registered student a course they paid for outside the
+ * site — cash at the office — or are being given free.
+ *
+ * Body: { email, courseId, method: 'cash' | 'complimentary', amount?, note? }
+ *
+ * The student must already have an account: access is tied to a user id, and
+ * creating accounts on someone's behalf would hand an admin a password they
+ * should never know. A cash sale also writes a completed payment_orders row,
+ * so it appears in the course's revenue and the Payments view like any other.
+ */
+router.post("/enrollments/grant-by-email", authMiddleware, async (req, res) => {
+    if (req.user.role !== "admin") {
+        return res.status(403).json({ error: "Only admins can grant course access by email." });
+    }
+
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const courseId = String(req.body?.courseId || "").trim();
+    const method = req.body?.method === "complimentary" ? "complimentary" : "cash";
+    const note = String(req.body?.note || "").trim().slice(0, 500) || null;
+    const rawAmount = req.body?.amount;
+
+    if (!email || !courseId) {
+        return res.status(400).json({ error: "Email and course are both required." });
+    }
+
+    const client = await pool.connect();
+    try {
+        await client.query("BEGIN");
+
+        const student = await client.query(
+            `SELECT id, name, email, role FROM users WHERE LOWER(email) = $1`,
+            [email]
+        );
+        if (student.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({
+                error: `No account is registered with ${email}. Ask the student to sign up first, then grant access.`,
+            });
+        }
+        const s = student.rows[0];
+        if (s.role !== "student") {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ error: `${s.email} is a ${s.role} account, not a student.` });
+        }
+
+        const course = await client.query(
+            `SELECT id, title, price, access_duration_months, access_duration_minutes
+               FROM courses WHERE id = $1 AND deleted_at IS NULL`,
+            [courseId]
+        );
+        if (course.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ error: "Course not found." });
+        }
+        const c = course.rows[0];
+
+        const existing = await client.query(
+            `SELECT expires_at FROM enrollments
+              WHERE user_id = $1 AND course_id = $2 AND ${activeEnrolmentSql("")}`,
+            [s.id, c.id]
+        );
+        if (existing.rows.length > 0) {
+            await client.query("ROLLBACK");
+            const until = existing.rows[0].expires_at;
+            return res.status(409).json({
+                error: `${s.name || s.email} already has access to "${c.title}"${
+                    until ? ` until ${new Date(until).toLocaleDateString("en-IN")}` : " (lifetime)"
+                }.`,
+            });
+        }
+
+        // Cash defaults to the course price; complimentary is always zero.
+        let amount = 0;
+        if (method === "cash") {
+            amount = rawAmount === undefined || rawAmount === null || rawAmount === ""
+                ? Number(c.price) || 0
+                : Number(rawAmount);
+            if (!Number.isFinite(amount) || amount < 0) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({ error: "Amount must be a number of rupees, 0 or more." });
+            }
+            amount = Math.round(amount * 100) / 100;
+        }
+
+        let orderId = null;
+        if (method === "cash" && amount > 0) {
+            orderId = `cash_${Date.now().toString(36)}${crypto.randomBytes(3).toString("hex")}`;
+            await client.query(
+                `INSERT INTO payment_orders
+                        (order_id, user_id, course_id, amount, status, provider)
+                 VALUES ($1, $2, $3, $4, 'completed', 'cash')`,
+                [orderId, s.id, c.id, amount]
+            );
+        }
+
+        const expiresAt = expiryFrom({
+            months: c.access_duration_months,
+            minutes: c.access_duration_minutes,
+        });
+
+        const enrolment = await client.query(
+            `INSERT INTO enrollments
+                    (user_id, course_id, status, payment_status, payment_id, amount_paid,
+                     enrolled_at, expires_at, enrollment_method, granted_by, enrollment_note, order_id)
+             VALUES ($1, $2, 'active', 'completed', $3, $4, NOW(), $5, $6, $7, $8, $3)
+             ON CONFLICT (user_id, course_id) DO UPDATE SET
+                    status = 'active',
+                    payment_status = 'completed',
+                    payment_id = EXCLUDED.payment_id,
+                    amount_paid = EXCLUDED.amount_paid,
+                    enrolled_at = NOW(),
+                    expires_at = EXCLUDED.expires_at,
+                    enrollment_method = EXCLUDED.enrollment_method,
+                    granted_by = EXCLUDED.granted_by,
+                    enrollment_note = EXCLUDED.enrollment_note,
+                    order_id = EXCLUDED.order_id,
+                    updated_at = NOW()
+             RETURNING id, enrolled_at, expires_at`,
+            [s.id, c.id, orderId, amount, expiresAt, method, req.user.id, note]
+        );
+
+        await client.query("COMMIT");
+
+        notifyUsers([s.id], {
+            type: "enrolment",
+            title: `You now have access to ${c.title}`,
+            body: method === "cash" ? "Your payment was received at the office." : null,
+            courseId: c.id,
+            actorId: req.user.id,
+            link: `/course/${c.id}`,
+        }).catch((e) => console.error("grant-by-email notify:", e));
+
+        res.json({
+            success: true,
+            message: `${s.name || s.email} now has access to "${c.title}"${
+                method === "cash" ? ` — ₹${amount.toLocaleString("en-IN")} cash recorded` : " — complimentary"
+            }.`,
+            enrollment: { ...enrolment.rows[0], student_name: s.name, course_title: c.title },
+        });
+    } catch (err) {
+        try { await client.query("ROLLBACK"); } catch { /* connection gone */ }
+        console.error("POST /analytics/enrollments/grant-by-email:", err);
+        res.status(500).json({ error: "Could not grant access. Please try again." });
+    } finally {
+        client.release();
+    }
+});
 
 /**
  * POST /api/analytics/enrollments/:enrollmentId/revoke
@@ -368,6 +539,8 @@ router.get("/dashboard", authMiddleware, async (req, res) => {
                 courses: coursesResult.rows.map(row => ({
                     id: row.id,
                     title: row.title,
+                    parent_course_id: row.parent_course_id,
+                    parent_title: row.parent_title,
                     price: parseFloat(row.price),
                     status: row.status,
                     thumbnail_url: row.thumbnail_url,

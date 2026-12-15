@@ -1023,6 +1023,18 @@ async function setupDatabase() {
         await pool.query(`ALTER TABLE enrollments ADD COLUMN IF NOT EXISTS order_id VARCHAR(255)`);
 
         /*
+         * How an enrolment came about, and who made it happen.
+         *
+         * Admins needed to see "who enrolled when and how" — online, free, or
+         * paid in cash at the office and granted by hand. Rows from before this
+         * column existed stay NULL and are classified from payment_orders when
+         * read (see GET /api/analytics/students).
+         */
+        await pool.query(`ALTER TABLE enrollments ADD COLUMN IF NOT EXISTS enrollment_method VARCHAR(20)`);
+        await pool.query(`ALTER TABLE enrollments ADD COLUMN IF NOT EXISTS granted_by UUID REFERENCES users(id) ON DELETE SET NULL`);
+        await pool.query(`ALTER TABLE enrollments ADD COLUMN IF NOT EXISTS enrollment_note TEXT`);
+
+        /*
          * Chapter tabs had no order of their own.
          *
          * The list endpoint sorted them by created_at, which is not an order so

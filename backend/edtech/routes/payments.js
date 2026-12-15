@@ -132,12 +132,15 @@ router.post("/create-order", authMiddleware, async (req, res) => {
             });
 
             await client.query(`
-                INSERT INTO enrollments (user_id, course_id, payment_status, status, enrolled_at, amount_paid, expires_at)
-                VALUES ($1, $2, 'completed', 'active', NOW(), 0, $3)
+                INSERT INTO enrollments (user_id, course_id, payment_status, status, enrolled_at, amount_paid, expires_at, enrollment_method)
+                VALUES ($1, $2, 'completed', 'active', NOW(), 0, $3, 'free')
                 ON CONFLICT (user_id, course_id)
                 DO UPDATE SET
                     status = 'active',
                     payment_status = 'completed',
+                    enrollment_method = 'free',
+                    granted_by = NULL,
+                    enrollment_note = NULL,
                     enrolled_at = NOW(),
                     expires_at = EXCLUDED.expires_at,
                     updated_at = NOW()
@@ -385,6 +388,9 @@ router.post("/verify", authMiddleware, requirePayments, async (req, res) => {
                 amount_paid = $2,
                 enrolled_at = NOW(),
                 expires_at = $5,
+                enrollment_method = 'razorpay',
+                granted_by = NULL,
+                enrollment_note = NULL,
                 updated_at = NOW()
             WHERE user_id = $3 AND course_id = $4
         `, [paymentId, order.amount, userId, courseId, paidExpiresAt]);

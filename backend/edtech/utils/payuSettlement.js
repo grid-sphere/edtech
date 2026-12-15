@@ -118,11 +118,14 @@ export async function settlePayuOrder({ txnid, status, amount, gatewayPaymentId,
          */
         await client.query(
             `INSERT INTO enrollments
-                    (user_id, course_id, status, payment_status, payment_id, amount_paid, enrolled_at, expires_at)
-             VALUES ($1, $2, 'active', 'completed', $3, $4, NOW(), $5)
+                    (user_id, course_id, status, payment_status, payment_id, amount_paid, enrolled_at, expires_at, enrollment_method)
+             VALUES ($1, $2, 'active', 'completed', $3, $4, NOW(), $5, 'payu')
              ON CONFLICT (user_id, course_id) DO UPDATE SET
                     status = 'active',
                     payment_status = 'completed',
+                    enrollment_method = 'payu',
+                    granted_by = NULL,
+                    enrollment_note = NULL,
                     payment_id = EXCLUDED.payment_id,
                     amount_paid = EXCLUDED.amount_paid,
                     enrolled_at = NOW(),
