@@ -16,7 +16,7 @@ export default function AnalyticsPage() {
   const [isLoading, setIsLoading] = useState(true);
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
-  // Bumped by the header button; the Students section opens its form on change.
+  // Bumped by the header button; the Students section opens its Access management tab on change.
   const [grantRequest, setGrantRequest] = useState(0);
   const studentsRef = useRef(null);
 

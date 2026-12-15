@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Users, Search, X, Loader, AlertTriangle, ShieldOff, ShieldCheck, Mail, UserPlus } from 'lucide-react';
 import { fetchAPI } from '../../services/api.js';
 import { useAuth } from '../../context/AuthContext.jsx';
@@ -346,7 +346,7 @@ export default function StudentDirectory({ courses: allCourses = [], grantReques
     [rows]
   );
 
-  // The page header's "Add student" opens Access management by bumping
+  // The page header's "Give course access" opens Access management by bumping
   // grantRequest. Adjusted during render, as React advises, not in an effect.
   const [seenGrantRequest, setSeenGrantRequest] = useState(grantRequest);
   if (grantRequest !== seenGrantRequest) {
@@ -415,6 +415,17 @@ export default function StudentDirectory({ courses: allCourses = [], grantReques
     </div>
   );
 
+  /*
+   * Hidden rather than unmounted on the other tabs, and placed third in both
+   * returns below, so switching tabs — or the list finishing loading — keeps
+   * the email, the account found and a half-filled form.
+   */
+  const accessPanel = isAdmin && (
+    <div hidden={view !== 'access'}>
+      <AccessManager courses={allCourses} onGranted={onGranted} />
+    </div>
+  );
+
   const status = actionMessage && (
     <p role="status" className="mb-3 rounded-lg border-2 border-black bg-[#A7E2D1] p-2 text-sm font-bold text-black">
       {actionMessage}
@@ -433,9 +444,9 @@ export default function StudentDirectory({ courses: allCourses = [], grantReques
       <section className={frame}>
         {head}
         {tabs}
-        {view === 'access' && isAdmin ? (
-          <AccessManager courses={allCourses} onGranted={onGranted} />
-        ) : loading ? (
+        {accessPanel}
+        {view !== 'access' && status}
+        {view === 'access' && isAdmin ? null : loading ? (
           <div className="flex items-center justify-center gap-2 py-12 font-bold text-gray-500">
             <Loader size={18} className="animate-spin" /> Loading students...
           </div>
@@ -451,6 +462,8 @@ export default function StudentDirectory({ courses: allCourses = [], grantReques
   return (
     <section className={frame}>
       {head}
+      {tabs}
+      {accessPanel}
 
       {neverLoggedIn > 0 && (
         <p className="flex items-center gap-1.5 text-xs font-bold text-[#F26B4D] mb-3">
@@ -465,8 +478,6 @@ export default function StudentDirectory({ courses: allCourses = [], grantReques
         </p>
       )}
       {status}
-
-      {tabs}
 
       {/* ------------------------------------------------------------ filters */}
       <div className="flex flex-col sm:flex-row gap-2 mb-4">
@@ -1012,19 +1023,48 @@ function AccessManager({ courses, onGranted }) {
   const pick = 'w-full px-3 py-2 rounded-xl border-2 border-black font-bold text-sm bg-white';
   const alertBox = 'rounded-lg border-2 border-red-500 bg-red-50 p-2 text-sm font-bold text-red-700';
 
-  const lookup = async (address) => {
-    setLooking(true);
-    setLookupError('');
+  // Only the latest lookup may write: an older one landing late would put
+  // another person's account under the email now in the field.
+  const lookupSeq = useRef(0);
+
+  /**
+   * `refresh` is the reload after a grant: if it fails, keep the account on
+   * screen with the success message — the grant itself went through.
+   */
+  const lookup = async (address, { refresh = false } = {}) => {
+    const seq = ++lookupSeq.current;
+    if (!refresh) {
+      setLooking(true);
+      setLookupError('');
+    }
     try {
       const res = await fetchAPI('/analytics/users/lookup', {
         method: 'POST',
         body: JSON.stringify({ email: address }),
       });
-      setFound({ user: res.user, enrollments: res.enrollments || [] });
+      if (seq === lookupSeq.current) setFound({ user: res.user, enrollments: res.enrollments || [] });
     } catch (err) {
-      setFound(null);
-      setLookupError(err.message || 'Could not look up that account. Please try again.');
+      if (seq === lookupSeq.current && !refresh) {
+        setFound(null);
+        setLookupError(err.message || 'Could not look up that account. Please try again.');
+      }
     } finally {
+      if (seq === lookupSeq.current && !refresh) setLooking(false);
+    }
+  };
+
+  /*
+   * Typing another address puts the shown account away: "Give access" sends
+   * the account on screen, and it must never be someone other than the email
+   * in the box.
+   */
+  const changeEmail = (value) => {
+    setEmail(value);
+    if (found) {
+      lookupSeq.current += 1; // drop any lookup still in flight
+      setFound(null);
+      setGranted('');
+      setGrantError('');
       setLooking(false);
     }
   };
@@ -1064,7 +1104,7 @@ function AccessManager({ courses, onGranted }) {
       setAmount('');
       setNote('');
       onGranted(message);
-      lookup(u.email); // show the new course in their list
+      lookup(u.email, { refresh: true }); // show the new course in their list
     } catch (err) {
       setGrantError(err.message || 'Could not grant access. Please try again.');
     } finally {
@@ -1089,9 +1129,9 @@ function AccessManager({ courses, onGranted }) {
                 type="email"
                 required
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => changeEmail(e.target.value)}
                 placeholder="student@example.com"
-                className={`${field} pl-9`}
+                className={`${field} pl-9 min-h-11`}
               />
             </div>
             <Button type="submit" variant="primary" className="py-2 text-base" disabled={looking}>
@@ -1141,9 +1181,10 @@ function AccessManager({ courses, onGranted }) {
                     </span>
                     <EnrolledVia r={x} inline />
                     <span className={`text-xs font-bold ${x.active ? 'text-[#18794E]' : 'text-gray-500'}`}>
+                      {/* Worded as the Students tab's Access column. */}
                       {x.active
-                        ? (x.expires_at ? `Access until ${new Date(x.expires_at).toLocaleDateString('en-IN')}` : 'Access for life')
-                        : (x.status === 'active' ? 'Expired' : 'No access')}
+                        ? (x.expires_at ? `Until ${new Date(x.expires_at).toLocaleDateString()}` : 'Lifetime')
+                        : (x.status === 'active' ? 'Expired' : 'Access revoked / inactive')}
                     </span>
                   </li>
                 ))}

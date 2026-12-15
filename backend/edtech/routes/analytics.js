@@ -196,20 +196,33 @@ router.post("/users/lookup", authMiddleware, async (req, res) => {
         );
         if (found.rows.length === 0) {
             return res.status(404).json({
-                error: `No account is registered with ${email}. Ask the student to sign up first.`,
+                error: `No account is registered with ${email}. Ask the student to sign up first, then grant access.`,
             });
         }
         const user = found.rows[0];
 
         const enrollments = await pool.query(
+            /*
+             * enrolled_via is classified as GET /students does — stored
+             * method, else the provider of the latest completed order — so
+             * one enrolment carries the same label in both tabs.
+             */
             `SELECT e.course_id, c.title, p.title AS parent_title, e.status,
                     e.enrolled_at, e.expires_at, e.amount_paid,
                     COALESCE(e.enrollment_method,
-                             CASE WHEN e.amount_paid > 0 THEN 'paid' ELSE 'free_or_granted' END) AS enrolled_via,
+                             (SELECT po.provider FROM payment_orders po
+                               WHERE po.user_id = e.user_id AND po.course_id = e.course_id
+                                 AND po.status = 'completed'
+                               ORDER BY po.created_at DESC LIMIT 1),
+                             CASE WHEN COALESCE(e.amount_paid, 0) > 0 THEN 'paid'
+                                  ELSE 'free_or_granted' END) AS enrolled_via,
+                    granter.name AS granted_by_name,
+                    e.enrollment_note,
                     (${activeEnrolmentSql("e")}) AS active
                FROM enrollments e
-               JOIN courses c ON c.id = e.course_id
+               JOIN courses c ON c.id = e.course_id AND c.deleted_at IS NULL
                LEFT JOIN courses p ON p.id = c.parent_course_id
+               LEFT JOIN users granter ON granter.id = e.granted_by
               WHERE e.user_id = $1
               ORDER BY e.enrolled_at DESC NULLS LAST`,
             [user.id]
