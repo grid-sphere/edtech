@@ -171,6 +171,58 @@ router.get("/students", authMiddleware, async (req, res) => {
 
 
 /**
+ * POST /api/analytics/users/lookup
+ *
+ * Admin only. Body: { email }. Finds any registered account by email —
+ * including one that signed up but never paid, which the Students list cannot
+ * show because it lists enrolments — so access can be given to it.
+ *
+ * POST, not GET: the email is a person's address and would otherwise sit in
+ * server and proxy logs as part of the URL.
+ */
+router.post("/users/lookup", authMiddleware, async (req, res) => {
+    if (req.user.role !== "admin") {
+        return res.status(403).json({ error: "Only admins can look up accounts." });
+    }
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    if (!email) return res.status(400).json({ error: "Enter an email address." });
+
+    try {
+        const found = await pool.query(
+            `SELECT id, name, email, phone, role, class_level, board, school,
+                    created_at, last_login
+               FROM users WHERE LOWER(email) = $1`,
+            [email]
+        );
+        if (found.rows.length === 0) {
+            return res.status(404).json({
+                error: `No account is registered with ${email}. Ask the student to sign up first.`,
+            });
+        }
+        const user = found.rows[0];
+
+        const enrollments = await pool.query(
+            `SELECT e.course_id, c.title, p.title AS parent_title, e.status,
+                    e.enrolled_at, e.expires_at, e.amount_paid,
+                    COALESCE(e.enrollment_method,
+                             CASE WHEN e.amount_paid > 0 THEN 'paid' ELSE 'free_or_granted' END) AS enrolled_via,
+                    (${activeEnrolmentSql("e")}) AS active
+               FROM enrollments e
+               JOIN courses c ON c.id = e.course_id
+               LEFT JOIN courses p ON p.id = c.parent_course_id
+              WHERE e.user_id = $1
+              ORDER BY e.enrolled_at DESC NULLS LAST`,
+            [user.id]
+        );
+
+        res.json({ success: true, user, enrollments: enrollments.rows });
+    } catch (err) {
+        console.error("POST /analytics/users/lookup:", err);
+        res.status(500).json({ error: "Could not look up that account. Please try again." });
+    }
+});
+
+/**
  * POST /api/analytics/enrollments/grant-by-email
  *
  * Admin only. Give a registered student a course they paid for outside the

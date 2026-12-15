@@ -1,17 +1,34 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import CoursePerformance from '../components/educator/CoursePerformance.jsx';
 import { 
   BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer 
 } from 'recharts';
-import { IndianRupee, Users, BookOpen, TrendingUp } from 'lucide-react';
+import { IndianRupee, Users, BookOpen, TrendingUp, UserPlus } from 'lucide-react';
 import { fetchAPI } from '../services/api.js';
 import { format } from 'date-fns';
 import { downloadCSV } from '../utils/exportCsv.js';
 import StudentDirectory from '../components/educator/StudentDirectory.jsx';
+import Button from '../components/ui/Button.jsx';
+import { useAuth } from '../context/AuthContext.jsx';
 
 export default function AnalyticsPage() {
   const [data, setData] = useState({ dashboard: null, earnings: null });
   const [isLoading, setIsLoading] = useState(true);
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
+  // Bumped by the header button; the Students section opens its form on change.
+  const [grantRequest, setGrantRequest] = useState(0);
+  const studentsRef = useRef(null);
+
+  /*
+   * The form lives with the student list at the bottom of the page, under the
+   * charts and every course. Admins looking for "give this student access"
+   * did not scroll that far, so the header offers it too and jumps there.
+   */
+  const openGrant = () => {
+    setGrantRequest((n) => n + 1);
+    studentsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   useEffect(() => {
     const loadAnalytics = async () => {
@@ -73,9 +90,16 @@ export default function AnalyticsPage() {
 
   return (
     <div className="pb-20">
-      <header className="mb-6 md:mb-10">
-        <h1 className="text-3xl md:text-5xl font-black tracking-tight mb-1 md:mb-2">Analytics.</h1>
-        <p className="text-base md:text-lg font-bold text-gray-600">Track your courses, students, and revenue.</p>
+      <header className="mb-6 md:mb-10 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+        <div>
+          <h1 className="text-3xl md:text-5xl font-black tracking-tight mb-1 md:mb-2">Analytics.</h1>
+          <p className="text-base md:text-lg font-bold text-gray-600">Track your courses, students, and revenue.</p>
+        </div>
+        {isAdmin && (
+          <Button variant="accent" onClick={openGrant} className="py-3 px-8 text-base border-[3px]">
+            <UserPlus size={20} className="mr-2 inline" /> Give course access
+          </Button>
+        )}
       </header>
 
       {/* --- STAT CARDS --- */}
@@ -160,8 +184,8 @@ export default function AnalyticsPage() {
       {/* Below the per-course figures: those answer "how is this course
           doing", this answers "how is this person doing", and the second
           question is usually the one that leads to a phone call. */}
-      <div className="mt-8 md:mt-12">
-        <StudentDirectory courses={courses} />
+      <div ref={studentsRef} className="mt-8 md:mt-12 scroll-mt-24">
+        <StudentDirectory courses={courses} grantRequest={grantRequest} />
       </div>
     </div>
   );

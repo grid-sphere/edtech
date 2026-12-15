@@ -67,12 +67,11 @@ function daysSince(iso) {
  * subjects appears three times, because "enrolled in which course" is the
  * question and collapsing them would hide the answer.
  */
-export default function StudentDirectory({ courses: allCourses = [] }) {
+export default function StudentDirectory({ courses: allCourses = [], grantRequest = 0 }) {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
   const [rows, setRows] = useState([]);
   const [sortBy, setSortBy] = useState('attention');
-  const [showGrant, setShowGrant] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
@@ -137,9 +136,10 @@ export default function StudentDirectory({ courses: allCourses = [] }) {
   const onGranted = async (message) => {
     setActionError('');
     setActionMessage(message);
-    setShowGrant(false);
     try {
       setRows(await loadRows());
+      setError('');
+      setLoading(false);
     } catch {
       // The grant itself succeeded; a stale list is the lesser problem.
     }
@@ -346,46 +346,111 @@ export default function StudentDirectory({ courses: allCourses = [] }) {
     [rows]
   );
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center gap-2 py-12 font-bold text-gray-500">
-        <Loader size={18} className="animate-spin" /> Loading students...
-      </div>
-    );
+  // The page header's "Add student" opens Access management by bumping
+  // grantRequest. Adjusted during render, as React advises, not in an effect.
+  const [seenGrantRequest, setSeenGrantRequest] = useState(grantRequest);
+  if (grantRequest !== seenGrantRequest) {
+    setSeenGrantRequest(grantRequest);
+    if (isAdmin) setView('access');
   }
 
-  if (error) {
-    return (
-      <div className="p-4 border-2 border-red-500 bg-red-50 rounded-xl font-bold text-red-700 text-sm">
-        {error}
-      </div>
-    );
-  }
-
-  return (
-    <section className="border-[3px] border-black rounded-2xl bg-white p-4 md:p-6 shadow-[6px_6px_0px_0px_#111]">
+  const head = (
+    <>
       <div className="flex flex-wrap items-center gap-2 mb-1">
         <Users size={20} strokeWidth={3} />
         <h2 className="font-black text-lg md:text-xl uppercase">Students</h2>
         <span className="ml-auto text-xs font-bold text-gray-500">
-          {uniqueStudents} student{uniqueStudents === 1 ? '' : 's'} · {rows.length} enrolment{rows.length === 1 ? '' : 's'}
+          {!loading && !error && (
+            <>{uniqueStudents} student{uniqueStudents === 1 ? '' : 's'} · {rows.length} enrolment{rows.length === 1 ? '' : 's'}</>
+          )}
         </span>
-        {isAdmin && (
-          <button
-            type="button"
-            onClick={() => setShowGrant((v) => !v)}
-            aria-expanded={showGrant}
-            className="inline-flex items-center gap-1 rounded-lg border-2 border-black bg-[#F9E076] px-2.5 py-1 text-xs font-black"
-          >
-            {showGrant ? <X size={12} /> : <UserPlus size={12} />}
-            {showGrant ? 'Close' : 'Add student'}
-          </button>
-        )}
       </div>
+    </>
+  );
 
-      {isAdmin && showGrant && (
-        <GrantByEmailForm courses={allCourses} onGranted={onGranted} />
-      )}
+  /*
+   * Three views, underlined like the curriculum tabs rather than boxed —
+   * these switch what the section is about, which is a navigation act, not a
+   * filter sitting alongside the search box. So they sit above the filters,
+   * which belong to the two lists and are not shown for Access management.
+   *
+   * Access management is admin only: it reaches any registered account, not
+   * just the ones enrolled in this teacher's courses.
+   */
+  const tabs = (
+    <div className="mb-3 flex items-stretch gap-6 overflow-x-auto border-b-2 border-black">
+      {[
+        ['students', 'Students', counts.students],
+        ['payments', 'Payments', counts.payments],
+        ...(isAdmin ? [['access', 'Access management', null]] : []),
+      ].map(([id, label, n]) => (
+        <button
+          key={id}
+          type="button"
+          onClick={() => setView(id)}
+          aria-current={view === id ? 'page' : undefined}
+          className={`relative shrink-0 px-1 pt-1 pb-2.5 text-sm font-bold transition-colors ${
+            view === id ? 'text-black' : 'text-gray-400 hover:text-gray-600'
+          }`}
+        >
+          {label}
+          {n !== null && !loading && !error && (
+            <span className={`ml-1.5 text-xs font-black tabular-nums ${view === id ? 'text-black/40' : 'text-gray-300'}`}>
+              {n}
+            </span>
+          )}
+          {/* Unfinished payments are the actionable number, so it is called
+              out on the tab rather than waiting to be discovered inside. */}
+          {id === 'payments' && counts.unfinished > 0 && (
+            <span className="ml-1.5 rounded-full bg-[#F26B4D] px-1.5 py-0.5 text-[10px] font-black text-white">
+              {counts.unfinished} unfinished
+            </span>
+          )}
+          <span
+            aria-hidden="true"
+            className={`absolute left-0 right-0 bottom-0 h-[3px] rounded-full ${view === id ? 'bg-[#F26B4D]' : 'bg-transparent'}`}
+          />
+        </button>
+      ))}
+    </div>
+  );
+
+  const status = actionMessage && (
+    <p role="status" className="mb-3 rounded-lg border-2 border-black bg-[#A7E2D1] p-2 text-sm font-bold text-black">
+      {actionMessage}
+    </p>
+  );
+
+  const frame = 'border-[3px] border-black rounded-2xl bg-white p-4 md:p-6 shadow-[6px_6px_0px_0px_#111]';
+
+  /*
+   * Access management does not depend on the list, so it is reachable while
+   * the list loads or after it fails — a failed list request must not take
+   * away the one way to fix a student's access by hand.
+   */
+  if (loading || error || view === 'access') {
+    return (
+      <section className={frame}>
+        {head}
+        {tabs}
+        {view === 'access' && isAdmin ? (
+          <AccessManager courses={allCourses} onGranted={onGranted} />
+        ) : loading ? (
+          <div className="flex items-center justify-center gap-2 py-12 font-bold text-gray-500">
+            <Loader size={18} className="animate-spin" /> Loading students...
+          </div>
+        ) : (
+          <div className="p-4 border-2 border-red-500 bg-red-50 rounded-xl font-bold text-red-700 text-sm">
+            {error}
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <section className={frame}>
+      {head}
 
       {neverLoggedIn > 0 && (
         <p className="flex items-center gap-1.5 text-xs font-bold text-[#F26B4D] mb-3">
@@ -399,11 +464,9 @@ export default function StudentDirectory({ courses: allCourses = [] }) {
           {actionError}
         </p>
       )}
-      {actionMessage && (
-        <p role="status" className="mb-3 rounded-lg border-2 border-black bg-[#A7E2D1] p-2 text-sm font-bold text-black">
-          {actionMessage}
-        </p>
-      )}
+      {status}
+
+      {tabs}
 
       {/* ------------------------------------------------------------ filters */}
       <div className="flex flex-col sm:flex-row gap-2 mb-4">
@@ -447,44 +510,6 @@ export default function StudentDirectory({ courses: allCourses = [] }) {
           <option value="attention">Needs attention first</option>
           <option value="newest">Newest first</option>
         </select>
-      </div>
-
-      {/*
-        Two views, underlined like the curriculum tabs rather than boxed —
-        these switch what the table is about, which is a navigation act, not a
-        filter sitting alongside the search box.
-      */}
-      <div className="mb-3 flex items-stretch gap-6 border-b-2 border-black">
-        {[
-          ['students', 'Students', counts.students],
-          ['payments', 'Payments', counts.payments],
-        ].map(([id, label, n]) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => setView(id)}
-            aria-current={view === id ? 'page' : undefined}
-            className={`relative shrink-0 px-1 pt-1 pb-2.5 text-sm font-bold transition-colors ${
-              view === id ? 'text-black' : 'text-gray-400 hover:text-gray-600'
-            }`}
-          >
-            {label}
-            <span className={`ml-1.5 text-xs font-black tabular-nums ${view === id ? 'text-black/40' : 'text-gray-300'}`}>
-              {n}
-            </span>
-            {/* Unfinished payments are the actionable number, so it is called
-                out on the tab rather than waiting to be discovered inside. */}
-            {id === 'payments' && counts.unfinished > 0 && (
-              <span className="ml-1.5 rounded-full bg-[#F26B4D] px-1.5 py-0.5 text-[10px] font-black text-white">
-                {counts.unfinished} unfinished
-              </span>
-            )}
-            <span
-              aria-hidden="true"
-              className={`absolute left-0 right-0 bottom-0 h-[3px] rounded-full ${view === id ? 'bg-[#F26B4D]' : 'bg-transparent'}`}
-            />
-          </button>
-        ))}
       </div>
 
       {shown.length === 0 ? (
@@ -960,137 +985,260 @@ function EnrolledVia({ r, inline = false }) {
 }
 
 /**
- * Admin only: give a registered student a course paid for in cash, or free.
+ * Admin only: Access management.
  *
- * Inline rather than a dialog: it sits above the list it adds to, so the new
- * row appearing underneath is the confirmation.
+ * The Students tab lists enrolments, so a person who signed up but never paid
+ * is not in it. Here an admin types any email, sees whose account it is and
+ * what they already have, and gives them a course — paid in cash at the
+ * office, or free.
  */
-function GrantByEmailForm({ courses, onGranted }) {
+function AccessManager({ courses, onGranted }) {
   const [email, setEmail] = useState('');
+  const [looking, setLooking] = useState(false);
+  const [lookupError, setLookupError] = useState('');
+  const [found, setFound] = useState(null); // { user, enrollments }
+
   const [courseId, setCourseId] = useState('');
   const [method, setMethod] = useState('cash');
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [grantError, setGrantError] = useState('');
+  const [granted, setGranted] = useState('');
 
-  const course = courses.find((c) => String(c.id) === courseId);
   const label = 'font-bold text-sm ml-1 mb-1 block';
-  // Inputs as the search box above is written; selects as the course filter.
+  // Inputs as the search box on the Students tab is written; selects as its course filter.
   const field = 'w-full px-3 py-2 rounded-xl border-2 border-black font-medium text-sm bg-white focus:outline-none focus:shadow-[3px_3px_0px_0px_#F26B4D]';
   const pick = 'w-full px-3 py-2 rounded-xl border-2 border-black font-bold text-sm bg-white';
+  const alertBox = 'rounded-lg border-2 border-red-500 bg-red-50 p-2 text-sm font-bold text-red-700';
 
-  const submit = async (e) => {
+  const lookup = async (address) => {
+    setLooking(true);
+    setLookupError('');
+    try {
+      const res = await fetchAPI('/analytics/users/lookup', {
+        method: 'POST',
+        body: JSON.stringify({ email: address }),
+      });
+      setFound({ user: res.user, enrollments: res.enrollments || [] });
+    } catch (err) {
+      setFound(null);
+      setLookupError(err.message || 'Could not look up that account. Please try again.');
+    } finally {
+      setLooking(false);
+    }
+  };
+
+  const search = (e) => {
+    e.preventDefault();
+    setGranted('');
+    setGrantError('');
+    setCourseId('');
+    lookup(email.trim());
+  };
+
+  const u = found?.user;
+  const isStudent = u?.role === 'student';
+  const hasAccess = new Set((found?.enrollments || []).filter((x) => x.active).map((x) => String(x.course_id)));
+  const course = courses.find((c) => String(c.id) === courseId);
+
+  const grant = async (e) => {
     e.preventDefault();
     setBusy(true);
-    setError('');
+    setGrantError('');
+    setGranted('');
     try {
       const res = await fetchAPI('/analytics/enrollments/grant-by-email', {
         method: 'POST',
         body: JSON.stringify({
-          email: email.trim(),
+          email: u.email,
           courseId,
           method,
           amount: method === 'cash' && amount !== '' ? Number(amount) : undefined,
           note: note.trim() || undefined,
         }),
       });
-      onGranted(res.message || 'Access granted.');
+      const message = res.message || 'Access granted.';
+      setGranted(message);
+      setCourseId('');
+      setAmount('');
+      setNote('');
+      onGranted(message);
+      lookup(u.email); // show the new course in their list
     } catch (err) {
-      setError(err.message || 'Could not grant access. Please try again.');
+      setGrantError(err.message || 'Could not grant access. Please try again.');
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <form onSubmit={submit} className="mb-4 rounded-xl border-2 border-black bg-[#FFF9E0] p-3 md:p-4 flex flex-col gap-3">
-      <p className="text-xs font-bold text-gray-600">
-        Give a course to a student who paid in cash, or for free. They must already have an account with this email.
-      </p>
-
-      {error && (
-        <p role="alert" className="rounded-lg border-2 border-red-500 bg-red-50 p-2 text-sm font-bold text-red-700">
-          {error}
+    <div className="flex flex-col gap-4">
+      {/* 1. Find the account */}
+      <form onSubmit={search} className="rounded-xl border-2 border-black bg-[#FFF9E0] p-3 md:p-4 flex flex-col gap-3">
+        <p className="text-xs font-bold text-gray-600">
+          Give a course to anyone with an account — including students who signed up but have not paid.
         </p>
-      )}
-
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div>
-          <label htmlFor="grant-email" className={label}>Student email</label>
-          <input
-            id="grant-email"
-            type="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="student@example.com"
-            className={field}
-          />
-        </div>
-        <div>
-          <label htmlFor="grant-course" className={label}>Course</label>
-          <select
-            id="grant-course"
-            required
-            value={courseId}
-            onChange={(e) => setCourseId(e.target.value)}
-            className={pick}
-          >
-            <option value="">Choose a course</option>
-            {courses.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.parent_title ? `${c.title} · in ${c.parent_title}` : c.title}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label htmlFor="grant-method" className={label}>Payment</label>
-          <select
-            id="grant-method"
-            value={method}
-            onChange={(e) => setMethod(e.target.value)}
-            className={pick}
-          >
-            <option value="cash">Paid in cash</option>
-            <option value="complimentary">Free — no payment</option>
-          </select>
-        </div>
-        {method === 'cash' && (
-          <div>
-            <label htmlFor="grant-amount" className={label}>Amount received (₹)</label>
-            <input
-              id="grant-amount"
-              type="number"
-              min="0"
-              step="0.01"
-              value={amount}
-              onChange={(e) => setAmount(e.target.value)}
-              placeholder={course ? `${Number(course.price) || 0} — the course price` : 'Defaults to the course price'}
-              className={field}
-            />
+          <label htmlFor="access-email" className={label}>Student email</label>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <div className="relative flex-1">
+              <Mail size={15} strokeWidth={3} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+              <input
+                id="access-email"
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="student@example.com"
+                className={`${field} pl-9`}
+              />
+            </div>
+            <Button type="submit" variant="primary" className="py-2 text-base" disabled={looking}>
+              {looking ? <Loader size={16} className="animate-spin" /> : <Search size={16} />}
+              {looking ? 'Finding…' : 'Find student'}
+            </Button>
           </div>
-        )}
-        <div className="md:col-span-2">
-          <label htmlFor="grant-note" className={label}>Note (optional)</label>
-          <input
-            id="grant-note"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            maxLength={500}
-            placeholder="Receipt number, who collected it…"
-            className={field}
-          />
         </div>
-      </div>
+        {lookupError && <p role="alert" className={alertBox}>{lookupError}</p>}
+      </form>
 
-      <div className="flex justify-end">
-        <Button type="submit" variant="primary" className="py-2" disabled={busy}>
-          {busy ? <Loader size={16} className="animate-spin" /> : <UserPlus size={16} />}
-          {busy ? 'Adding…' : 'Add student'}
-        </Button>
-      </div>
-    </form>
+      {u && (
+        <>
+          {/* 2. Whose account it is, and what they already have */}
+          <div className="rounded-xl border-2 border-black p-3 md:p-4">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <h3 className="font-black text-base">{u.name || 'No name given'}</h3>
+              <span className="rounded-full border border-black/15 bg-gray-100 px-2 py-0.5 text-[11px] font-black text-gray-600 capitalize">
+                {u.role}
+              </span>
+            </div>
+            <dl className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 text-sm">
+              {[
+                ['Email', u.email],
+                ['Mobile', u.phone],
+                ['Class', [u.class_level, u.board].filter(Boolean).join(' · ')],
+                ['School', u.school],
+                ['Joined', u.created_at ? enrolledAt(u.created_at) : null],
+                ['Last signed in', u.last_login ? `${enrolledAt(u.last_login)} (${ago(u.last_login)})` : 'Never'],
+              ].map(([k, v]) => (
+                <div key={k} className="flex gap-2 min-w-0">
+                  <dt className="font-bold text-gray-500 shrink-0">{k}</dt>
+                  <dd className="font-medium break-words min-w-0">{v || '—'}</dd>
+                </div>
+              ))}
+            </dl>
+
+            <h4 className="mt-4 mb-2 font-bold text-sm">Courses</h4>
+            {found.enrollments.length === 0 ? (
+              <p className="text-sm font-medium text-gray-500">Not enrolled in any course yet.</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {found.enrollments.map((x) => (
+                  <li key={x.course_id} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+                    <span className="font-bold">
+                      {x.parent_title ? `${x.title} · in ${x.parent_title}` : x.title}
+                    </span>
+                    <EnrolledVia r={x} inline />
+                    <span className={`text-xs font-bold ${x.active ? 'text-[#18794E]' : 'text-gray-500'}`}>
+                      {x.active
+                        ? (x.expires_at ? `Access until ${new Date(x.expires_at).toLocaleDateString('en-IN')}` : 'Access for life')
+                        : (x.status === 'active' ? 'Expired' : 'No access')}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {/* 3. Give a course */}
+          {!isStudent ? (
+            <p role="alert" className={alertBox}>
+              This is a {u.role} account, not a student. Only student accounts can be given a course.
+            </p>
+          ) : (
+            <form onSubmit={grant} className="rounded-xl border-2 border-black bg-[#FFF9E0] p-3 md:p-4 flex flex-col gap-3">
+              <h4 className="font-bold text-sm">Give {u.name || 'this student'} a course</h4>
+
+              {grantError && <p role="alert" className={alertBox}>{grantError}</p>}
+              {granted && (
+                <p role="status" className="rounded-lg border-2 border-black bg-[#A7E2D1] p-2 text-sm font-bold text-black">
+                  {granted}
+                </p>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="md:col-span-2">
+                  <label htmlFor="access-course" className={label}>Course</label>
+                  <select
+                    id="access-course"
+                    required
+                    value={courseId}
+                    onChange={(e) => setCourseId(e.target.value)}
+                    className={pick}
+                  >
+                    <option value="">Choose a course</option>
+                    {courses.map((c) => {
+                      const has = hasAccess.has(String(c.id));
+                      return (
+                        <option key={c.id} value={c.id} disabled={has}>
+                          {c.parent_title ? `${c.title} · in ${c.parent_title}` : c.title}
+                          {has ? ' — already has access' : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="access-method" className={label}>Payment</label>
+                  <select
+                    id="access-method"
+                    value={method}
+                    onChange={(e) => setMethod(e.target.value)}
+                    className={pick}
+                  >
+                    <option value="cash">Paid in cash</option>
+                    <option value="complimentary">Free — no payment</option>
+                  </select>
+                </div>
+                {method === 'cash' && (
+                  <div>
+                    <label htmlFor="access-amount" className={label}>Amount received (₹)</label>
+                    <input
+                      id="access-amount"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={amount}
+                      onChange={(e) => setAmount(e.target.value)}
+                      placeholder={course ? `${Number(course.price) || 0} — the course price` : 'Defaults to the course price'}
+                      className={field}
+                    />
+                  </div>
+                )}
+                <div className="md:col-span-2">
+                  <label htmlFor="access-note" className={label}>Note (optional)</label>
+                  <input
+                    id="access-note"
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    maxLength={500}
+                    placeholder="Receipt number, who collected it…"
+                    className={field}
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <Button type="submit" variant="primary" className="py-2 text-base" disabled={busy}>
+                  {busy ? <Loader size={16} className="animate-spin" /> : <UserPlus size={16} />}
+                  {busy ? 'Giving access…' : 'Give access'}
+                </Button>
+              </div>
+            </form>
+          )}
+        </>
+      )}
+    </div>
   );
 }
