@@ -1006,7 +1006,7 @@ function GrantByEmailForm({ courses, onGranted }) {
   return (
     <form onSubmit={submit} className="mb-4 rounded-xl border-2 border-black bg-[#FFF9E0] p-3 md:p-4 flex flex-col gap-3">
       <p className="text-xs font-bold text-gray-600">
-        For a student who paid in cash or is getting the course free. They must already have an account with this email.
+        Give a course to a student who paid in cash, or for free. They must already have an account with this email.
       </p>
 
       {error && (
@@ -1046,15 +1046,15 @@ function GrantByEmailForm({ courses, onGranted }) {
           </select>
         </div>
         <div>
-          <label htmlFor="grant-method" className={label}>How they paid</label>
+          <label htmlFor="grant-method" className={label}>Payment</label>
           <select
             id="grant-method"
             value={method}
             onChange={(e) => setMethod(e.target.value)}
             className={pick}
           >
-            <option value="cash">Cash</option>
-            <option value="complimentary">Complimentary</option>
+            <option value="cash">Paid in cash</option>
+            <option value="complimentary">Free — no payment</option>
           </select>
         </div>
         {method === 'cash' && (
