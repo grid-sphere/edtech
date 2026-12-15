@@ -31,7 +31,7 @@ export default function AuthPage() {
         <div className="absolute inset-0 bg-[#F26B4D] rounded-3xl brutal-border translate-x-2 translate-y-2"></div>
         
         <div className="relative bg-white brutal-border rounded-3xl p-8 text-center">
-          <h1 className="text-4xl font-bold mb-2 tracking-tight">CourseVault</h1>
+          <h1 className="text-3xl sm:text-4xl font-bold mb-2 tracking-tight break-words">Shardavidyapeeth</h1>
           <p className="text-gray-600 font-medium mb-6">Master new skills today.</p>
 
           {/* The Log In / Sign Up switch is hidden during a reset: those tabs

@@ -328,7 +328,7 @@ export default function CourseDetailPage() {
         key: orderData.keyId,
         amount: Math.round(orderData.amount * 100),
         currency: orderData.currency,
-        name: "CourseVault.",
+        name: "Shardavidyapeeth",
         description: `Enrollment: ${orderData.courseTitle}`,
         order_id: orderData.orderId,
         handler: async function (response) {
