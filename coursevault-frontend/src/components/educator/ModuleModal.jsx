@@ -4,20 +4,28 @@ import { X } from 'lucide-react';
 import Button from '../ui/Button.jsx';
 import { fetchAPI } from '../../services/api.js';
 
-export default function ModuleModal({ isOpen, onClose, courseId, module = null, onSave }) {
+/**
+ * @param {Array}  groups          the course's module groups; empty when grouping
+ *   is off, which hides the Group field and leaves a module's group untouched
+ * @param {string} defaultGroupId  the group a new module starts in
+ */
+export default function ModuleModal({ isOpen, onClose, courseId, module = null, onSave, groups = [], defaultGroupId = null }) {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [groupId, setGroupId] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
     if (module) {
       setTitle(module.title);
       setDescription(module.description || '');
+      setGroupId(module.group_id || '');
     } else {
       setTitle('');
       setDescription('');
+      setGroupId(defaultGroupId || '');
     }
-  }, [module, isOpen]);
+  }, [module, isOpen, defaultGroupId]);
 
   if (!isOpen) return null;
 
@@ -25,6 +33,7 @@ export default function ModuleModal({ isOpen, onClose, courseId, module = null, 
     e.preventDefault();
     setIsSubmitting(true);
     const data = { course_id: courseId, title, description };
+    if (groups.length > 0) data.group_id = groupId || null;
 
     try {
       if (module) {
@@ -60,6 +69,15 @@ export default function ModuleModal({ isOpen, onClose, courseId, module = null, 
             <label className="font-bold text-sm ml-1 mb-1 block">Description</label>
             <textarea value={description} onChange={e => setDescription(e.target.value)} rows={3} className="w-full bg-[#F4F4F4] border-2 border-black rounded-xl px-4 py-2 font-medium focus:outline-none focus:shadow-[4px_4px_0px_0px_#87CEFA]" />
           </div>
+          {groups.length > 0 && (
+            <div>
+              <label htmlFor="module-group" className="font-bold text-sm ml-1 mb-1 block">Group</label>
+              <select id="module-group" value={groupId} onChange={e => setGroupId(e.target.value)} className="w-full bg-[#F4F4F4] border-2 border-black rounded-xl px-4 py-2 font-medium focus:outline-none focus:shadow-[4px_4px_0px_0px_#87CEFA]">
+                <option value="">No group (shown under Other modules)</option>
+                {groups.map(g => <option key={g.id} value={g.id}>{g.title}</option>)}
+              </select>
+            </div>
+          )}
           <div className="flex justify-end gap-3 mt-4">
             <button type="button" onClick={onClose} className="px-6 py-2 border-[3px] border-black rounded-xl font-bold hover:bg-gray-100 transition-colors">Cancel</button>
             <Button type="submit" variant="secondary" className="py-2" disabled={isSubmitting}>

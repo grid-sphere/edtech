@@ -1035,6 +1035,32 @@ async function setupDatabase() {
         await pool.query(`ALTER TABLE enrollments ADD COLUMN IF NOT EXISTS enrollment_note TEXT`);
 
         /*
+         * Optional groups of modules — "Physical", "Organic", "Inorganic" inside
+         * Chemistry.
+         *
+         * Off by default per course (module_groups_enabled), so every existing
+         * course keeps its flat list until a teacher turns grouping on. Turning
+         * it off again hides the headings but keeps each module's group_id, so
+         * the grouping comes back as it was.
+         *
+         * Deleting a group never deletes modules: ON DELETE SET NULL leaves them
+         * ungrouped.
+         */
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS module_groups (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                course_id UUID NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                title VARCHAR(255) NOT NULL,
+                group_order INT DEFAULT 0,
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                updated_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        `);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_module_groups_course_id ON module_groups(course_id)`);
+        await pool.query(`ALTER TABLE modules ADD COLUMN IF NOT EXISTS group_id UUID REFERENCES module_groups(id) ON DELETE SET NULL`);
+        await pool.query(`ALTER TABLE courses ADD COLUMN IF NOT EXISTS module_groups_enabled BOOLEAN DEFAULT FALSE`);
+
+        /*
          * Chapter tabs had no order of their own.
          *
          * The list endpoint sorted them by created_at, which is not an order so

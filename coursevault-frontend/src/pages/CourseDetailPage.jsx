@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
-import { Play, Plus, Edit, Trash2, Users } from 'lucide-react';
+import { Play, Plus, Edit, Trash2, Users, ChevronUp, ChevronDown, Pencil } from 'lucide-react';
 import Badge from '../components/ui/Badge.jsx';
 import CourseAccordion from '../components/course/CourseAccordion.jsx';
 import CourseCard from '../components/course/CourseCard.jsx';
@@ -45,6 +45,7 @@ export default function CourseDetailPage() {
 
   const [course, setCourse] = useState(null);
   const [modules, setModules] = useState([]);
+  const [moduleGroups, setModuleGroups] = useState([]);
   const [subjects, setSubjects] = useState([]);
   const [searchParams, setSearchParams] = useSearchParams();
   /*
@@ -81,6 +82,9 @@ export default function CourseDetailPage() {
   const [activeModuleId, setActiveModuleId] = useState(null);
   const [activeFolderId, setActiveFolderId] = useState(null);
   const [editingModule, setEditingModule] = useState(null);
+  // The group a new module starts in, when added from a group's own header.
+  const [newModuleGroupId, setNewModuleGroupId] = useState(null);
+  const [movingGroup, setMovingGroup] = useState(false);
   const [contentModalTab, setContentModalTab] = useState('pdf');
 
   /**
@@ -107,6 +111,7 @@ export default function CourseDetailPage() {
       const data = await fetchAPI(`/courses/${id}`);
       setCourse(data.course);
       setModules(data.modules || []);
+      setModuleGroups(data.moduleGroups || []);
       setSubjects(data.subjects || []);
 
       // Modules start collapsed. Auto-opening the first one pushed the rest of
@@ -392,6 +397,96 @@ export default function CourseDetailPage() {
     }
   };
 
+  /* --------------------------------------------------------- module groups */
+
+  const groupsOn = !!course.module_groups_enabled;
+
+  const openAddModule = (groupId = null) => {
+    setEditingModule(null);
+    setNewModuleGroupId(groupId);
+    setIsModuleModalOpen(true);
+  };
+
+  const handleToggleGroups = async (enabled) => {
+    setCourse((c) => ({ ...c, module_groups_enabled: enabled }));
+    try {
+      await fetchAPI('/modules/groups/enabled', {
+        method: 'PUT',
+        body: JSON.stringify({ courseId: course.id, enabled }),
+      });
+    } catch (err) {
+      setCourse((c) => ({ ...c, module_groups_enabled: !enabled }));
+      alert(err.message || 'Could not change module grouping');
+    }
+  };
+
+  const handleAddGroup = async (title) => {
+    await fetchAPI('/modules/groups', {
+      method: 'POST',
+      body: JSON.stringify({ courseId: course.id, title }),
+    });
+    await loadCourseData({ silent: true });
+  };
+
+  const handleRenameGroup = async (groupId, title) => {
+    await fetchAPI(`/modules/groups/${groupId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ title }),
+    });
+    setModuleGroups((gs) => gs.map((g) => (g.id === groupId ? { ...g, title } : g)));
+  };
+
+  const handleDeleteGroup = async (group) => {
+    if (!window.confirm(`Delete the group "${group.title}"? Its modules are kept, without a group.`)) return;
+    try {
+      await fetchAPI(`/modules/groups/${group.id}`, { method: 'DELETE' });
+      loadCourseData({ silent: true });
+    } catch (err) {
+      alert(err.message || 'Delete failed');
+    }
+  };
+
+  const handleMoveGroup = async (index, step) => {
+    // One move at a time: two overlapping saves could land in either order.
+    if (movingGroup) return;
+    const next = [...moduleGroups];
+    const target = index + step;
+    if (target < 0 || target >= next.length) return;
+    [next[index], next[target]] = [next[target], next[index]];
+    setModuleGroups(next);
+    setMovingGroup(true);
+    try {
+      await fetchAPI('/modules/groups/reorder', {
+        method: 'PUT',
+        body: JSON.stringify({ courseId: course.id, orderedIds: next.map((g) => g.id) }),
+      });
+    } catch (err) {
+      alert(err.message || 'Could not save the new order');
+      loadCourseData({ silent: true });
+    } finally {
+      setMovingGroup(false);
+    }
+  };
+
+  /*
+   * What the curriculum shows, in order: one section per group, then the
+   * modules in no group. With grouping off it is one section with no heading,
+   * exactly the flat list this page always had.
+   *
+   * Students never see an empty group; the teacher does, so it can be filled.
+   */
+  const curriculumSections = (() => {
+    if (!groupsOn) return [{ group: null, modules }];
+    const known = new Set(moduleGroups.map((g) => g.id));
+    const sections = moduleGroups.map((g) => ({
+      group: g,
+      modules: modules.filter((m) => m.group_id === g.id),
+    }));
+    sections.push({ group: null, modules: modules.filter((m) => !known.has(m.group_id)) });
+    return sections.filter((s) => s.modules.length > 0 || (isCreator && s.group));
+  })();
+  const hasGroupHeadings = groupsOn && curriculumSections.some((s) => s.group);
+
   /*
    * Remaining access, as one short line for the card.
    *
@@ -510,7 +605,7 @@ export default function CourseDetailPage() {
                 </button>
 
                 <button
-                  onClick={() => { setEditingModule(null); setIsModuleModalOpen(true); }}
+                  onClick={() => openAddModule()}
                   className="h-11 md:h-12 w-full md:w-auto md:px-5 flex items-center justify-center gap-2 px-3 text-sm md:text-base font-bold border-2 border-black rounded-xl bg-[#F26B4D] shadow-[3px_3px_0px_0px_#111] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[1px_1px_0px_0px_#111] transition-all"
                 >
                   Add Module
@@ -671,60 +766,103 @@ export default function CourseDetailPage() {
       <div className={`mb-2 ${
         subjects.length > 0 && modules.length === 0 ? 'hidden' : ''
       }`}>
-        <h2 className="text-lg md:text-2xl font-black">Curriculum</h2>
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+          <h2 className="text-lg md:text-2xl font-black">Curriculum</h2>
+          {isCreator && (
+            <label className="flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={groupsOn}
+                onChange={(e) => handleToggleGroups(e.target.checked)}
+                className="w-5 h-5 border-2 border-black rounded cursor-pointer accent-[#F26B4D]"
+              />
+              <span className="font-bold text-sm">Group modules</span>
+            </label>
+          )}
+        </div>
+        {isCreator && groupsOn && <AddGroupForm onAdd={handleAddGroup} />}
       </div>
       {/* gap-2, as between the class rows on home. gap-6 here was most of a
           module card's height of empty space between every pair. */}
       <div className="flex flex-col gap-2">
-        {modules.map((module, moduleIndex) => (
-          <CourseAccordion
-            key={module.id}
-            module={module}
-            /*
-             * Numbered from zero, and from the position in the list rather than
-             * from module_order.
-             *
-             * module_order leaves gaps when a module is deleted (0, 1, 3),
-             * which would display as "0, 1, 3"; the index always renumbers to
-             * 0, 1, 2 however the underlying rows are arranged.
-             *
-             * The badge renders `moduleNumber ?? '•'`, and nullish coalescing
-             * passes 0 through — with `||` the first module would silently show
-             * a bullet instead of its number.
-             */
-            moduleNumber={moduleIndex}
-            isOpen={expandedModules.includes(module.id)}
-            onToggle={() => setExpandedModules(prev => prev.includes(module.id) ? prev.filter(m => m !== module.id) : [...prev, module.id])}
+        {curriculumSections.map((section, sectionIndex) => {
+          // Numbering runs on across groups, so module 4 is still module 4.
+          const before = curriculumSections
+            .slice(0, sectionIndex)
+            .reduce((n, s) => n + s.modules.length, 0);
+          const groupIndex = section.group ? moduleGroups.findIndex((g) => g.id === section.group.id) : -1;
+          return (
+            <section key={section.group?.id || 'ungrouped'} className={`flex flex-col gap-2 ${hasGroupHeadings && sectionIndex > 0 ? 'mt-3' : ''}`}>
+              {hasGroupHeadings && (
+                <ModuleGroupHeader
+                  title={section.group ? section.group.title : 'Other modules'}
+                  count={section.modules.length}
+                  canManage={isCreator && !!section.group}
+                  isFirst={groupIndex === 0 || movingGroup}
+                  isLast={groupIndex === moduleGroups.length - 1 || movingGroup}
+                  onMove={(step) => handleMoveGroup(groupIndex, step)}
+                  onRename={(title) => handleRenameGroup(section.group.id, title)}
+                  onAddModule={() => openAddModule(section.group.id)}
+                  onDelete={() => handleDeleteGroup(section.group)}
+                />
+              )}
+              {isCreator && section.group && section.modules.length === 0 && (
+                <p className="text-xs md:text-sm font-bold text-gray-500 px-1">
+                  No modules in this group yet. Add one with the + button, or pick this group when editing a module.
+                </p>
+              )}
+              {section.modules.map((module, indexInSection) => (
+                <CourseAccordion
+                  key={module.id}
+                  module={module}
+                  /*
+                   * Numbered from zero, and from the position in the list rather than
+                   * from module_order.
+                   *
+                   * module_order leaves gaps when a module is deleted (0, 1, 3),
+                   * which would display as "0, 1, 3"; the index always renumbers to
+                   * 0, 1, 2 however the underlying rows are arranged.
+                   *
+                   * The badge renders `moduleNumber ?? '•'`, and nullish coalescing
+                   * passes 0 through — with `||` the first module would silently show
+                   * a bullet instead of its number.
+                   */
+                  moduleNumber={before + indexInSection}
+                  isOpen={expandedModules.includes(module.id)}
+                  onToggle={() => setExpandedModules(prev => prev.includes(module.id) ? prev.filter(m => m !== module.id) : [...prev, module.id])}
 
-            /*
-             * Opening something is not finishing it.
-             *
-             * This used to POST is_completed:true the instant an item was
-             * tapped, so the whole course marked itself complete as fast as a
-             * student could click down the list — and the progress ring, the
-             * streak and the educator's analytics all measured "files opened",
-             * which is not a thing anybody wanted to know.
-             *
-             * Completion now comes from the viewer, when the video actually
-             * ends or the reader actually reaches the last page of the PDF.
-             */
-            onContentClick={(content) => setActiveContent(content)}
+                  /*
+                   * Opening something is not finishing it.
+                   *
+                   * This used to POST is_completed:true the instant an item was
+                   * tapped, so the whole course marked itself complete as fast as a
+                   * student could click down the list — and the progress ring, the
+                   * streak and the educator's analytics all measured "files opened",
+                   * which is not a thing anybody wanted to know.
+                   *
+                   * Completion now comes from the viewer, when the video actually
+                   * ends or the reader actually reaches the last page of the PDF.
+                   */
+                  onContentClick={(content) => setActiveContent(content)}
 
-            completedContentIds={completedContentIds}
-            onProgressRefresh={() => loadProgress(course.id)}
-            isCreator={isCreator}
-            /* Admins may rename any course's chapter tabs (the API allows it
-               via canManage), without taking on the owner's other controls. */
-            canRenameTabs={isCreator || user?.role === 'admin'}
-            onAddContent={(mId, fId) => { setActiveModuleId(mId); setActiveFolderId(fId); setContentModalTab('video'); setIsContentModalOpen(true); }}
-            onAddPDF={(mId, fId) => { setActiveModuleId(mId); setActiveFolderId(fId); setContentModalTab('pdf'); setIsContentModalOpen(true); }}
-            onEditModule={(mod) => { setEditingModule(mod); setIsModuleModalOpen(true); }}
-            onDeleteModule={handleDeleteModule}
-            courseId={course.id}
-            isEnrolled={isEnrolled}
-            onRefreshCurriculum={loadCourseData}
-          />
-        ))}
+                  completedContentIds={completedContentIds}
+                  onProgressRefresh={() => loadProgress(course.id)}
+                  isCreator={isCreator}
+                  /* Admins may rename any course's chapter tabs (the API allows it
+                     via canManage), without taking on the owner's other controls. */
+                  canRenameTabs={isCreator || user?.role === 'admin'}
+                  onAddContent={(mId, fId) => { setActiveModuleId(mId); setActiveFolderId(fId); setContentModalTab('video'); setIsContentModalOpen(true); }}
+                  onAddPDF={(mId, fId) => { setActiveModuleId(mId); setActiveFolderId(fId); setContentModalTab('pdf'); setIsContentModalOpen(true); }}
+                  onEditModule={(mod) => { setEditingModule(mod); setIsModuleModalOpen(true); }}
+                  onDeleteModule={handleDeleteModule}
+                  courseId={course.id}
+                  isEnrolled={isEnrolled}
+                  onRefreshCurriculum={loadCourseData}
+                />
+              ))}
+            </section>
+          );
+        })}
       </div>
 
       <MediaViewerModal
@@ -739,7 +877,15 @@ export default function CourseDetailPage() {
 
       {/* Educator Modals */}
       <CourseModal isOpen={isCourseModalOpen} onClose={() => setIsCourseModalOpen(false)} course={course} onSave={loadCourseData} />
-      <ModuleModal isOpen={isModuleModalOpen} onClose={() => setIsModuleModalOpen(false)} courseId={course.id} module={editingModule} onSave={loadCourseData} />
+      <ModuleModal
+        isOpen={isModuleModalOpen}
+        onClose={() => setIsModuleModalOpen(false)}
+        courseId={course.id}
+        module={editingModule}
+        onSave={loadCourseData}
+        groups={groupsOn ? moduleGroups : []}
+        defaultGroupId={newModuleGroupId}
+      />
 
       <ContentModal
         isOpen={isContentModalOpen}
@@ -757,6 +903,153 @@ export default function CourseDetailPage() {
           courseTitle={course.title}
           onClose={() => setIsAnnounceOpen(false)}
         />
+      )}
+    </div>
+  );
+}
+
+const iconButton =
+  'w-7 h-7 shrink-0 flex items-center justify-center bg-white border-2 border-black rounded-lg shadow-[2px_2px_0px_0px_#111] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all disabled:opacity-40 disabled:pointer-events-none';
+const groupInput =
+  'flex-1 min-w-0 bg-white border-2 border-black rounded-xl px-3 h-11 md:h-12 font-medium focus:outline-none focus:shadow-[4px_4px_0px_0px_#87CEFA]';
+
+/** The teacher's "new group" row under the Curriculum heading. */
+function AddGroupForm({ onAdd }) {
+  const [title, setTitle] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async (e) => {
+    e.preventDefault();
+    const name = title.trim();
+    if (!name) return;
+    setSaving(true);
+    setError('');
+    try {
+      await onAdd(name);
+      setTitle('');
+    } catch (err) {
+      setError(err.message || 'Could not add the group');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form onSubmit={submit} className="mt-2">
+      <div className="flex gap-2">
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="New group, e.g. Organic Chemistry"
+          aria-label="New group name"
+          maxLength={255}
+          // Locked while saving: the box is cleared when the save lands, which
+          // would otherwise wipe whatever was typed in the meantime.
+          disabled={saving}
+          className={`${groupInput} disabled:opacity-60`}
+        />
+        <button
+          type="submit"
+          disabled={saving || !title.trim()}
+          className="h-11 md:h-12 shrink-0 px-4 md:px-5 flex items-center gap-1.5 text-sm md:text-base font-bold border-2 border-black rounded-xl bg-[#F26B4D] shadow-[3px_3px_0px_0px_#111] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[1px_1px_0px_0px_#111] transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none"
+        >
+          <Plus size={16} strokeWidth={3} />
+          {saving ? 'Adding...' : 'Add group'}
+        </button>
+      </div>
+      {error && <p role="alert" className="mt-1 text-xs font-bold text-red-700">{error}</p>}
+    </form>
+  );
+}
+
+/**
+ * A group's heading over its modules. The teacher's controls — move, rename,
+ * add a module here, delete — appear only when canManage is set; the
+ * "Other modules" heading has none.
+ */
+function ModuleGroupHeader({ title, count, canManage, isFirst, isLast, onMove, onRename, onAddModule, onDelete }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(title);
+  const [saving, setSaving] = useState(false);
+
+  const startEditing = () => {
+    setDraft(title);
+    setEditing(true);
+  };
+
+  const save = async (e) => {
+    e.preventDefault();
+    const next = draft.trim();
+    if (!next || next === title) {
+      setEditing(false);
+      return;
+    }
+    setSaving(true);
+    try {
+      await onRename(next);
+      setEditing(false);
+    } catch (err) {
+      alert(err.message || 'Could not rename this group');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <form onSubmit={save} className="flex gap-2 px-1">
+        <input
+          autoFocus
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Escape') setEditing(false); }}
+          aria-label="Group name"
+          maxLength={255}
+          className={groupInput}
+        />
+        <button
+          type="submit"
+          disabled={saving}
+          className="h-11 md:h-12 shrink-0 px-4 md:px-5 text-sm md:text-base font-bold border-2 border-black rounded-xl bg-[#A7E2D1] shadow-[3px_3px_0px_0px_#111] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[1px_1px_0px_0px_#111] transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none"
+        >
+          {saving ? 'Saving...' : 'Save'}
+        </button>
+        <button
+          type="button"
+          onClick={() => setEditing(false)}
+          className="h-11 md:h-12 shrink-0 px-4 md:px-5 text-sm md:text-base font-bold border-2 border-black rounded-xl bg-white hover:bg-gray-100 transition-colors"
+        >
+          Cancel
+        </button>
+      </form>
+    );
+  }
+
+  return (
+    <div className="flex items-center gap-2 px-1 pb-1 border-b-2 border-black">
+      <h3 className="min-w-0 flex-1 text-base md:text-xl font-black leading-tight break-words">{title}</h3>
+      <span className="shrink-0 text-xs font-bold uppercase tracking-widest text-gray-500">
+        {count} {count === 1 ? 'module' : 'modules'}
+      </span>
+      {canManage && (
+        <div className="shrink-0 flex items-center gap-1">
+          <button type="button" onClick={() => onMove(-1)} disabled={isFirst} title="Move group up" aria-label={`Move ${title} up`} className={`${iconButton} hover:bg-[#F9E076]`}>
+            <ChevronUp size={14} strokeWidth={3} />
+          </button>
+          <button type="button" onClick={() => onMove(1)} disabled={isLast} title="Move group down" aria-label={`Move ${title} down`} className={`${iconButton} hover:bg-[#F9E076]`}>
+            <ChevronDown size={14} strokeWidth={3} />
+          </button>
+          <button type="button" onClick={startEditing} title="Rename group" aria-label={`Rename ${title}`} className={`${iconButton} hover:bg-[#F9E076]`}>
+            <Pencil size={13} strokeWidth={2.5} />
+          </button>
+          <button type="button" onClick={onAddModule} title="Add a module to this group" aria-label={`Add a module to ${title}`} className={`${iconButton} hover:bg-[#F9E076]`}>
+            <Plus size={14} strokeWidth={3} />
+          </button>
+          <button type="button" onClick={onDelete} title="Delete group" aria-label={`Delete ${title}`} className={`${iconButton} text-red-500 hover:bg-red-50`}>
+            <Trash2 size={13} strokeWidth={2.5} />
+          </button>
+        </div>
       )}
     </div>
   );

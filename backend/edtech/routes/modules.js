@@ -2,14 +2,204 @@
 
 import express from "express";
 import pool from "../config/database.js";
-import authMiddleware, { canManage } from "../middleware/auth.js";
+import authMiddleware, { authOnly, canManage } from "../middleware/auth.js";
 
 const router = express.Router()
-// POST /api/modules
+
+/* ------------------------------------------------------------ module groups
+ *
+ * Optional headings over a course's modules ("Physical", "Organic",
+ * "Inorganic" inside Chemistry). Registered before every `/:id` route, which
+ * would otherwise take "groups" for a module id.
+ *
+ * These use authOnly and check ownership against the course themselves:
+ * authMiddleware's id inference does not know what a group is.
+ */
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isUuid = (v) => typeof v === "string" && UUID_RE.test(v);
+
+/** The course if this user may manage it, else sends the error and returns null. */
+async function managedCourse(courseId, user, res) {
+    if (!isUuid(courseId)) {
+        res.status(400).json({ error: "courseId is required" });
+        return null;
+    }
+    const r = await pool.query(
+        `SELECT id, educator_id FROM courses WHERE id = $1 AND is_active = true`,
+        [courseId]
+    );
+    if (r.rows.length === 0) {
+        res.status(404).json({ error: "Course not found" });
+        return null;
+    }
+    if (!canManage(r.rows[0].educator_id, user)) {
+        res.status(403).json({ error: "Only the course owner or an admin can change its module groups" });
+        return null;
+    }
+    return r.rows[0];
+}
+
+/** A group and the course it belongs to, if this user may manage it. */
+async function managedGroup(groupId, user, res) {
+    if (!isUuid(groupId)) {
+        res.status(404).json({ error: "Group not found" });
+        return null;
+    }
+    const r = await pool.query(
+        `SELECT g.id, g.course_id, c.educator_id
+           FROM module_groups g JOIN courses c ON c.id = g.course_id
+          WHERE g.id = $1 AND c.is_active = true`,
+        [groupId]
+    );
+    if (r.rows.length === 0) {
+        res.status(404).json({ error: "Group not found" });
+        return null;
+    }
+    if (!canManage(r.rows[0].educator_id, user)) {
+        res.status(403).json({ error: "Only the course owner or an admin can change its module groups" });
+        return null;
+    }
+    return r.rows[0];
+}
+
+/**
+ * Is groupId one of this course's groups? null/"" means "no group" and is fine.
+ * Returns the id to store, or undefined when it does not belong to the course.
+ */
+async function groupForCourse(groupId, courseId) {
+    if (groupId === null || groupId === "") return null;
+    if (!isUuid(groupId)) return undefined;
+    const r = await pool.query(
+        `SELECT id FROM module_groups WHERE id = $1 AND course_id = $2`,
+        [groupId, courseId]
+    );
+    return r.rows[0]?.id;
+}
+
+const cleanTitle = (t) => (typeof t === "string" ? t.trim().slice(0, 255) : "");
+
+// PUT /api/modules/groups/enabled  { courseId, enabled }
+router.put("/groups/enabled", authOnly, async (req, res) => {
+    try {
+        const { courseId, enabled } = req.body;
+        if (typeof enabled !== "boolean") {
+            return res.status(400).json({ error: "enabled must be true or false" });
+        }
+        if (!(await managedCourse(courseId, req.user, res))) return;
+        await pool.query(
+            `UPDATE courses SET module_groups_enabled = $1, updated_at = NOW() WHERE id = $2`,
+            [enabled, courseId]
+        );
+        res.json({ success: true, enabled });
+    } catch (err) {
+        console.error("Module groups toggle error:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// PUT /api/modules/groups/reorder  { courseId, orderedIds }
+router.put("/groups/reorder", authOnly, async (req, res) => {
+    try {
+        const { courseId, orderedIds } = req.body;
+        if (!Array.isArray(orderedIds) || orderedIds.length === 0 || !orderedIds.every(isUuid)) {
+            return res.status(400).json({ error: "orderedIds array is required" });
+        }
+        if (!(await managedCourse(courseId, req.user, res))) return;
+        // The whole list, every group once: a partial list would leave the
+        // groups it skipped sharing positions with the ones it moved.
+        const all = await pool.query(`SELECT id FROM module_groups WHERE course_id = $1`, [courseId]);
+        const known = new Set(all.rows.map((r) => r.id));
+        if (new Set(orderedIds).size !== orderedIds.length
+            || orderedIds.length !== known.size
+            || !orderedIds.every((g) => known.has(g))) {
+            return res.status(400).json({ error: "Send every group of this course once, in the new order" });
+        }
+        // Pinned to this course, so ids from another course are never touched.
+        const { rowCount } = await pool.query(
+            `UPDATE module_groups AS g
+                SET group_order = v.ord, updated_at = NOW()
+               FROM (
+                    SELECT unnest($2::uuid[]) AS id,
+                           generate_subscripts($2::uuid[], 1) - 1 AS ord
+               ) AS v
+              WHERE g.id = v.id AND g.course_id = $1::uuid`,
+            [courseId, orderedIds]
+        );
+        res.json({ success: true, reordered: rowCount });
+    } catch (err) {
+        console.error("Module group reorder error:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// POST /api/modules/groups  { courseId, title }
+router.post("/groups", authOnly, async (req, res) => {
+    try {
+        const { courseId } = req.body;
+        const title = cleanTitle(req.body.title);
+        if (!title) return res.status(400).json({ error: "Give the group a name" });
+        if (!(await managedCourse(courseId, req.user, res))) return;
+        const result = await pool.query(
+            `INSERT INTO module_groups (course_id, title, group_order)
+             VALUES ($1, $2, (SELECT COALESCE(MAX(group_order), -1) + 1 FROM module_groups WHERE course_id = $1))
+             RETURNING id, course_id, title, group_order`,
+            [courseId, title]
+        );
+        res.status(201).json({ success: true, group: result.rows[0] });
+    } catch (err) {
+        console.error("Module group create error:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// PUT /api/modules/groups/:groupId  { title }
+router.put("/groups/:groupId", authOnly, async (req, res) => {
+    try {
+        const title = cleanTitle(req.body.title);
+        if (!title) return res.status(400).json({ error: "Give the group a name" });
+        if (!(await managedGroup(req.params.groupId, req.user, res))) return;
+        const result = await pool.query(
+            `UPDATE module_groups SET title = $1, updated_at = NOW() WHERE id = $2
+             RETURNING id, course_id, title, group_order`,
+            [title, req.params.groupId]
+        );
+        res.json({ success: true, group: result.rows[0] });
+    } catch (err) {
+        console.error("Module group rename error:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// DELETE /api/modules/groups/:groupId — its modules stay, ungrouped.
+router.delete("/groups/:groupId", authOnly, async (req, res) => {
+    try {
+        if (!(await managedGroup(req.params.groupId, req.user, res))) return;
+        await pool.query(`DELETE FROM module_groups WHERE id = $1`, [req.params.groupId]);
+        res.json({ success: true });
+    } catch (err) {
+        console.error("Module group delete error:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // POST /api/modules
 router.post("/", authMiddleware, async (req, res) => {
     try {
         const { course_id, title, description } = req.body;
+
+        // Only the course's owner or an admin may add modules to it.
+        // authMiddleware has no :id here, so it never checked this.
+        if (!(await managedCourse(course_id, req.user, res))) return;
+
+        // Optional. An id from another course is refused rather than stored.
+        let groupId = null;
+        if (req.body.group_id !== undefined) {
+            groupId = await groupForCourse(req.body.group_id, course_id);
+            if (groupId === undefined) {
+                return res.status(400).json({ error: "That group does not belong to this course" });
+            }
+        }
 
         // FIX: Removed 'AND is_active = true' from this query.
         // It will now safely count deleted modules to avoid unique constraint crashes.
@@ -21,9 +211,9 @@ router.post("/", authMiddleware, async (req, res) => {
         const nextOrder = orderResult.rows[0]?.next_order || 0;
         
         const result = await pool.query(`
-            INSERT INTO modules (course_id, title, description, module_order, content_ids, is_active)
-            VALUES ($1, $2, $3, $4, $5, true) RETURNING *
-        `, [course_id, title, description, nextOrder, []]);
+            INSERT INTO modules (course_id, title, description, module_order, content_ids, is_active, group_id)
+            VALUES ($1, $2, $3, $4, $5, true, $6) RETURNING *
+        `, [course_id, title, description, nextOrder, [], groupId]);
         
         res.status(201).json({ success: true, module: result.rows[0] });
     } catch (err) {
@@ -138,7 +328,23 @@ router.put("/:id", authMiddleware, async (req, res) => {
         if (!req.isCourseCreator) {
             return res.status(403).json({ error: "Only course creator can update modules" });
         }
-        
+
+        /*
+         * Checked against the module's own course. Inside this router
+         * authMiddleware takes a module id for a content id, misses, and lets
+         * any educator through — so one teacher could edit another's modules.
+         */
+        const owner = await pool.query(
+            `SELECT m.course_id, c.educator_id
+               FROM modules m JOIN courses c ON c.id = m.course_id
+              WHERE m.id = $1`,
+            [id]
+        );
+        if (owner.rows.length === 0) return res.status(404).json({ error: "Module not found" });
+        if (!canManage(owner.rows[0].educator_id, req.user)) {
+            return res.status(403).json({ error: "Only the course owner or an admin can update its modules" });
+        }
+
         const updateFields = [];
         const values = [];
         let paramCounter = 1;
@@ -154,6 +360,14 @@ router.put("/:id", authMiddleware, async (req, res) => {
         if (module_order !== undefined) {
             updateFields.push(`module_order = $${paramCounter++}`);
             values.push(module_order);
+        }
+        if (req.body.group_id !== undefined) {
+            const groupId = await groupForCourse(req.body.group_id, owner.rows[0].course_id);
+            if (groupId === undefined) {
+                return res.status(400).json({ error: "That group does not belong to this course" });
+            }
+            updateFields.push(`group_id = $${paramCounter++}`);
+            values.push(groupId);
         }
         
         if (updateFields.length === 0) {

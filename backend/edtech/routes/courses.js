@@ -477,6 +477,15 @@ router.get("/:id", async (req, res) => {
             ORDER BY module_order ASC
         `, [id]);
 
+        // Module groups, in their own order. Sent whether or not grouping is on,
+        // so a teacher turning it back on gets their groups straight back.
+        const groupsResult = await pool.query(`
+            SELECT id, title, group_order
+              FROM module_groups
+             WHERE course_id = $1
+             ORDER BY group_order ASC, created_at ASC
+        `, [id]);
+
         const modules = [];
         for (const module of modulesResult.rows) {
             let contents = [];
@@ -529,6 +538,7 @@ router.get("/:id", async (req, res) => {
                 isCreator
             },
             modules,
+            moduleGroups: groupsResult.rows,
             // Always an array. A client that has to distinguish "no subjects"
             // from "this key is missing" will eventually get it wrong.
             subjects: subjectsResult.rows,
