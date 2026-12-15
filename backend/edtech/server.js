@@ -30,6 +30,7 @@ import pool from "./config/database.js";
 import { r2Client, R2_BUCKET_NAME } from "./config/r2.js";
 import { RENEWED_TOKEN_HEADER, JWT_EXPIRES_IN } from "./config/jwt.js";
 import { pipeStream } from "./utils/helpers.js";
+import { reconcilePendingPayuOrders } from "./utils/payuSettlement.js";
 
 const app = express();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1129,6 +1130,35 @@ setupDatabase()
     // would race the migrations on a first boot.
     .then(() => recoverInterruptedJobs())
     .catch((err) => console.error("Startup tasks failed:", err));
+
+/*
+ * Settle PayU payments whose browser redirect never arrived.
+ *
+ * The redirect back from PayU is the student's browser, and browsers get
+ * closed, lose signal, or stay in a UPI app. Every few minutes, ask PayU
+ * about orders still waiting on an answer, so a paid student gets access
+ * even if they never come back to the site.
+ */
+if (PAYMENT_PROVIDER === "payu") {
+    let reconciling = false;
+    const runPayuReconcile = async () => {
+        if (reconciling) return;
+        reconciling = true;
+        try {
+            const results = await reconcilePendingPayuOrders({
+                minAgeMinutes: 5, maxAgeHours: 72, source: "job",
+            });
+            const recovered = results.filter((r) => r.outcome === "success").length;
+            if (recovered) console.log(`💳 PayU reconcile: ${recovered} paid order(s) enrolled`);
+        } catch (err) {
+            console.error("PayU reconcile job failed:", err.message);
+        } finally {
+            reconciling = false;
+        }
+    };
+    setTimeout(runPayuReconcile, 60 * 1000);
+    setInterval(runPayuReconcile, 10 * 60 * 1000).unref();
+}
 
 // ============================================
 // CORS Middleware (MUST BE FIRST!)

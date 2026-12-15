@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { Play, Plus, Edit, Trash2, Users } from 'lucide-react';
 import Badge from '../components/ui/Badge.jsx';
@@ -93,7 +93,9 @@ export default function CourseDetailPage() {
   useEffect(() => {
     const outcome = searchParams.get('payment');
     if (!outcome) return;
-    setPaymentNotice(outcome === 'success' ? 'success' : 'failed');
+    setPaymentNotice(
+      outcome === 'success' ? 'success' : outcome === 'pending' ? 'pending' : 'failed'
+    );
     const next = new URLSearchParams(searchParams);
     next.delete('payment');
     setSearchParams(next, { replace: true });
@@ -197,6 +199,48 @@ export default function CourseDetailPage() {
   };
 
   useEffect(() => { loadCourseData(); }, [id]);
+
+  /*
+   * A payment can succeed without PayU's redirect ever reaching us — the tab
+   * was closed, the phone lost signal, or the bank answered "pending" first.
+   * While a student is not enrolled, ask the server to check their unsettled
+   * orders with PayU, and keep asking for a few minutes if one is pending.
+   * Access then appears here on its own, instead of the student paying twice.
+   */
+  const paymentNoticeRef = useRef(paymentNotice);
+  useEffect(() => { paymentNoticeRef.current = paymentNotice; }, [paymentNotice]);
+  useEffect(() => {
+    if (!course || course.id !== id || !user || isStaff(user) || isEnrolled) return;
+
+    let cancelled = false;
+    let timer;
+    let tries = 0;
+    const check = async () => {
+      try {
+        const notice = paymentNoticeRef.current;
+        const r = await fetchAPI('/payments/payu/reconcile', {
+          method: 'POST',
+          body: JSON.stringify({
+            courseId: id,
+            includeFailed: notice === 'failed' || notice === 'pending',
+          }),
+        });
+        if (cancelled) return;
+        if (r.enrolled) {
+          setPaymentNotice('success');
+          loadCourseData({ silent: true });
+        } else if (r.pending) {
+          setPaymentNotice('pending');
+          if (++tries < 10) timer = setTimeout(check, 30000);
+        }
+      } catch {
+        // Payments not configured, or offline: nothing to settle from here.
+      }
+    };
+    check();
+    return () => { cancelled = true; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [course?.id, id, user?.id, isEnrolled]);
 
   if (isLoading) return <div className="text-center font-bold py-20 text-gray-400">Loading...</div>;
   if (!course) return <div className="text-center font-bold py-20 text-red-500">Course not found.</div>;
@@ -557,19 +601,26 @@ export default function CourseDetailPage() {
 
         Stated on the page rather than in an alert(): they have just come back
         from another site and the first thing they need is confirmation that
-        their money did something. A failure says to try again rather than
-        implying the charge went through.
+        their money did something. "Pending" means PayU or the bank has not
+        answered yet; a failure never promises the student was not charged,
+        because a lost redirect can look exactly like one.
       */}
       {paymentNotice && (
         <div
           role="status"
           className={`mb-3 p-3 border-2 border-black rounded-xl font-bold text-xs md:text-sm shadow-[3px_3px_0px_0px_#111] ${
-            paymentNotice === 'success' ? 'bg-[#A7E2D1]' : 'bg-red-100 text-red-800'
+            paymentNotice === 'success'
+              ? 'bg-[#A7E2D1]'
+              : paymentNotice === 'pending'
+                ? 'bg-amber-50 text-amber-900'
+                : 'bg-red-100 text-red-800'
           }`}
         >
           {paymentNotice === 'success'
             ? 'Payment received — you now have access to this course.'
-            : 'That payment did not go through, and you have not been charged. You can try again.'}
+            : paymentNotice === 'pending'
+              ? 'We are confirming your payment with the bank. Access will appear here on its own within a few minutes — please do not pay again.'
+              : 'That payment did not go through. If money was deducted, it will be confirmed here within a few minutes, or returned by your bank.'}
         </div>
       )}
 

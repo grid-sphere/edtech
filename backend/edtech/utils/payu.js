@@ -150,6 +150,58 @@ export function hashesMatch(a, b) {
 }
 
 /**
+ * PayU's server-to-server "verify_payment" endpoint.
+ *
+ * The browser redirect to surl/furl is the only other signal PayU gives us,
+ * and it is not reliable: a student who closes the tab, loses signal, or
+ * switches to a UPI app and never comes back has paid without the redirect
+ * ever arriving. This asks PayU directly what happened to a txnid.
+ */
+export const PAYU_VERIFY_ENDPOINT = PAYU_MODE === "live"
+    ? "https://info.payu.in/merchant/postservice.php?form=2"
+    : "https://test.payu.in/merchant/postservice.php?form=2";
+
+/**
+ * Ask PayU for the outcome of one transaction.
+ *
+ * Returns null when PayU has no record of the txnid (the student never
+ * reached the payment page), otherwise the normalised status and amount.
+ * Throws on network or HTTP errors so callers can retry later.
+ *
+ * @param {string} txnid
+ * @returns {Promise<null | {status: string, amount: string, mihpayid: string|null, errorMessage: string|null}>}
+ */
+export async function verifyTransaction(txnid) {
+    const command = "verify_payment";
+    const hash = sha512([PAYU_MERCHANT_KEY, command, txnid, PAYU_MERCHANT_SALT].join("|"));
+
+    const res = await fetch(PAYU_VERIFY_ENDPOINT, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            Accept: "application/json",
+        },
+        body: new URLSearchParams({ key: PAYU_MERCHANT_KEY, command, var1: txnid, hash }),
+        signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`PayU verify_payment HTTP ${res.status}`);
+
+    const data = await res.json();
+    const t = data?.transaction_details?.[txnid];
+    if (!t) return null;
+
+    const status = String(t.status || "").trim().toLowerCase();
+    if (!status || status === "not found") return null;
+
+    return {
+        status,
+        amount: t.amt ?? t.transaction_amount ?? "",
+        mihpayid: t.mihpayid || null,
+        errorMessage: t.error_Message || t.field9 || null,
+    };
+}
+
+/**
  * A transaction id PayU will accept.
  *
  * Alphanumeric and short: PayU rejects long ids and anything with punctuation,

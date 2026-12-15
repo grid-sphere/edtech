@@ -17,6 +17,11 @@ import {
 import pool from "../config/database.js";
 import { expiryFrom, activeEnrolmentSql } from "../utils/enrollmentAccess.js";
 import { notifyCourseOwner } from "../utils/notify.js";
+import {
+    settlePayuOrder,
+    reconcilePayuOrder,
+    reconcilePendingPayuOrders,
+} from "../utils/payuSettlement.js";
 import authMiddleware from "../middleware/auth.js";
 
 const router = express.Router();
@@ -76,6 +81,21 @@ function requirePayments(req, res, next) {
 router.post("/create-order", authMiddleware, async (req, res) => {
     const { courseId } = req.body;
     const userId = req.user.id;
+
+    /*
+     * Before taking a second payment, settle any earlier one PayU may already
+     * have taken. Otherwise a student whose redirect was lost pays twice — or
+     * is shown PayU's "duplicate transaction" error on the reused txnid.
+     */
+    if (PAYMENT_PROVIDER === "payu" && courseId) {
+        try {
+            await reconcilePendingPayuOrders({
+                userId, courseId, minAgeMinutes: 0, maxAgeHours: 72, limit: 3, source: "pre-order",
+            });
+        } catch (err) {
+            console.error("[payu] pre-order reconcile failed:", err.message);
+        }
+    }
 
     const client = await pool.connect();
 
@@ -425,111 +445,78 @@ router.post("/payu/callback", async (req, res) => {
         return res.redirect(303, back(courseId, "failed"));
     }
 
-    const client = await pool.connect();
     try {
-        if (!hashesMatch(body.hash, responseHash(body))) {
-            console.error(`[payu] hash mismatch on txnid ${txnid} — ignoring callback`);
-            return res.redirect(303, back(courseId, "failed"));
+        let result;
+        if (hashesMatch(body.hash, responseHash(body))) {
+            result = await settlePayuOrder({
+                txnid,
+                status,
+                amount,
+                gatewayPaymentId: mihpayid || null,
+                errorMessage: errorMessage || null,
+                source: "callback",
+            });
+        } else {
+            /*
+             * The posted form cannot be trusted, but the payment behind it may
+             * be real. Ask PayU directly instead of telling a student who has
+             * just paid that it failed. A forged form gains nothing: access is
+             * granted only on PayU's own server-to-server answer.
+             */
+            console.error(`[payu] hash mismatch on txnid ${txnid} — verifying with PayU`);
+            result = await reconcilePayuOrder(txnid, "callback-verify");
         }
 
-        await client.query("BEGIN");
-
-        const orderRes = await client.query(
-            `SELECT user_id, course_id, amount, status
-               FROM payment_orders
-              WHERE order_id = $1 AND provider = 'payu'
-              FOR UPDATE`,
-            [txnid]
-        );
-
-        if (orderRes.rows.length === 0) {
-            await client.query("ROLLBACK");
-            console.error(`[payu] callback for unknown txnid ${txnid}`);
-            return res.redirect(303, back(courseId, "failed"));
-        }
-
-        const order = orderRes.rows[0];
-
-        if (order.status === "completed") {
-            await client.query("ROLLBACK");
-            return res.redirect(303, back(order.course_id, "success"));
-        }
-
-        if (String(status).toLowerCase() !== "success") {
-            await client.query(
-                `UPDATE payment_orders
-                    SET status = 'failed', error_message = $2, updated_at = NOW()
-                  WHERE order_id = $1`,
-                [txnid, errorMessage || status || "failed"]
-            );
-            await client.query("COMMIT");
-            return res.redirect(303, back(order.course_id, "failed"));
-        }
-
-        // Unchanged — the amount check below is the guard against forged
-        // or incorrect payment values and must not be removed.
-        if (formatAmount(order.amount) !== formatAmount(amount)) {
-            await client.query(
-                `UPDATE payment_orders
-                    SET status = 'failed',
-                        error_message = $2,
-                        updated_at = NOW()
-                  WHERE order_id = $1`,
-                [txnid, `amount mismatch: expected ${formatAmount(order.amount)}, got ${formatAmount(amount)}`]
-            );
-            await client.query("COMMIT");
-            console.error(`[payu] amount mismatch on ${txnid}`);
-            return res.redirect(303, back(order.course_id, "failed"));
-        }
-
-        await client.query(
-            `UPDATE payment_orders
-                SET status = 'completed',
-                    gateway_payment_id = $2,
-                    updated_at = NOW()
-              WHERE order_id = $1`,
-            [txnid, mihpayid || null]
-        );
-
-        const duration = await client.query(
-            `SELECT access_duration_months, access_duration_minutes FROM courses WHERE id = $1`,
-            [order.course_id]
-        );
-        const expiresAt = expiryFrom({
-            months: duration.rows[0]?.access_duration_months,
-            minutes: duration.rows[0]?.access_duration_minutes,
-        });
-
-        await client.query(
-            `UPDATE enrollments
-                SET status = 'active',
-                    payment_status = 'completed',
-                    payment_id = $1,
-                    amount_paid = $2,
-                    enrolled_at = NOW(),
-                    expires_at = $5,
-                    updated_at = NOW()
-              WHERE user_id = $3 AND course_id = $4`,
-            [mihpayid || txnid, order.amount, order.user_id, order.course_id, expiresAt]
-        );
-
-        await client.query("COMMIT");
-
-        await notifyCourseOwner(order.course_id, {
-            type: "enrolment",
-            title: "A student enrolled",
-            body: `Paid ₹${order.amount}`,
-            actorId: order.user_id,
-            link: `/analytics`,
-        });
-
-        return res.redirect(303, back(order.course_id, "success"));
+        const state = result.outcome === "success" ? "success"
+            : result.outcome === "failed" ? "failed"
+            : "pending";
+        return res.redirect(303, back(result.courseId || courseId, state));
     } catch (err) {
-        try { await client.query("ROLLBACK"); } catch { /* connection already gone */ }
+        // We do not know whether the student paid, so do not say they did not.
+        // The reconciler and the course page will settle it.
         console.error("[payu] callback error:", err);
-        return res.redirect(303, back(courseId, "failed"));
-    } finally {
-        client.release();
+        return res.redirect(303, back(courseId, "pending"));
+    }
+});
+
+/**
+ * POST /api/payments/payu/reconcile
+ *
+ * The student's course page asks this when they are not enrolled: "did a
+ * payment of mine go through after all?". Checks only this student's own
+ * unsettled orders for this course, against PayU directly.
+ */
+router.post("/payu/reconcile", authMiddleware, requirePayments, async (req, res) => {
+    const { courseId, includeFailed } = req.body || {};
+    if (!courseId) return res.status(400).json({ error: "courseId is required" });
+
+    try {
+        let results = [];
+        if (PAYMENT_PROVIDER === "payu") {
+            results = await reconcilePendingPayuOrders({
+                userId: req.user.id,
+                courseId,
+                minAgeMinutes: 0,
+                maxAgeHours: 72,
+                includeFailed: Boolean(includeFailed),
+                limit: 5,
+                source: "student",
+            });
+        }
+
+        const enrolment = await pool.query(
+            `SELECT 1 FROM enrollments
+              WHERE user_id = $1 AND course_id = $2 AND ${activeEnrolmentSql('')}`,
+            [req.user.id, courseId]
+        );
+
+        res.json({
+            enrolled: enrolment.rows.length > 0,
+            pending: results.some((r) => r.outcome === "pending"),
+        });
+    } catch (err) {
+        console.error("[payu] reconcile error:", err);
+        res.status(500).json({ error: "Could not check payment status." });
     }
 });
 
